@@ -12,6 +12,7 @@
 #include "app_config.h"
 #include "app_types.h"
 #include "app_state.h"
+#include "city_runtime.h"
 
 #include "ambient.h"
 #include "ambient_service.h"
@@ -28,20 +29,17 @@
 
 #include "connectivity.h"
 
-// Timestamp ostatniej udanej lub podjętej synchronizacji czasu.
-unsigned long lastTimeSyncMillis = 0;
-
 // Globalny stan runtime używany przez prostą pętlę firmware bez RTOS tasków użytkownika.
 uint16_t ambientFiltered = 0;
 bool isNightMode = false;
 bool g_wifiFallbackDhcp = false;
 bool g_wifiUsingStaticIp = false;
 uint8_t g_wifiProfileIndex = 0xFF;
-bool g_networkReady = false;
 RuntimeWiFiConfig g_runtimeWiFiConfig = {};
 volatile bool g_otaInProgress = false;
 volatile uint8_t g_otaProgressPercent = 0;
 bool g_timeSynced = false;
+bool g_timeSyncStarted = false;
 AppPage g_currentPage = PAGE_MAIN;
 bool g_touchWasActive = false;
 bool g_touchSampleValid = false;
@@ -51,12 +49,6 @@ TFT_eSPI tft;
 TAMC_GT911* ts = nullptr;
 GfxUi* ui = nullptr;
 uint8_t g_activeCityIndex = 0;
-
-// Cache view-modelu per miasto. UI czyta z nich gotowe dane zamiast pytać
-// bezpośrednio serwisy sieciowe w trakcie renderowania.
-CurrentWeatherViewState g_weatherCache[CITY_COUNT] = {};
-ForecastViewState g_forecastCache[CITY_COUNT] = {};
-AqiViewState g_aqiCache[CITY_COUNT] = {};
 
 const int16_t centerWidth = TFT_WIDTH / 2;
 
@@ -160,6 +152,8 @@ const RectangleDef MENU_VIEW_FORECAST_BOX = {26, 128, 22, 22};
 const RectangleDef MENU_VIEW_SUN_BOX = {26, 168, 22, 22};
 const RectangleDef MENU_VIEW_AQI_BOX = {26, 208, 22, 22};
 const RectangleDef MENU_VIEW_RAD_BOX = {26, 248, 22, 22};
+const RectangleDef MENU_VIEW_OPTIONAL_CITY_BOX = {26, 288, 22, 22};
+const RectangleDef MENU_VIEW_OPTIONAL_CITY_ROW = {26, 282, 266, 34};
 const RectangleDef MENU_BRIGHT_AUTO_BOX = {26, 96, 22, 22};
 const RectangleDef MENU_BRIGHT_DAY_BOX = {26, 146, 22, 22};
 const RectangleDef MENU_BRIGHT_NIGHT_BOX = {26, 196, 22, 22};
@@ -192,7 +186,6 @@ const RectangleDef MENU_RGB_SLIDER_B = {214, 96, 28, 210};
 // Cache renderu sekcji UI. Każda sekcja porównuje swój ostatni klucz,
 // żeby uniknąć pełnych repaintów przy nieistotnych zmianach stanu.
 uint32_t g_lastClockRenderMs = 0;
-uint32_t g_lastTimeSyncAttemptMs = 0;
 uint32_t g_lastDebugRenderMs = 0;
 uint32_t g_nextNetworkJobSlotMs = 0;
 uint32_t g_lastFullPageRenderMs = 0;
@@ -231,19 +224,11 @@ int8_t g_overlayPressedButton = -1;
 MenuScreen g_menuScreen = MENU_HOME;
 MenuDraftState g_menuDraft = {};
 
-// Historia temperatur jest trzymana jako bufor kołowy per miasto.
-// Pierwsze 24 próbki zbieramy przy każdym nowym odczycie pogody,
-// później dokładamy już tylko próbki godzinowe.
-float g_tempHistory[CITY_COUNT][TEMP_HISTORY_SIZE] = {};
-uint32_t g_tempHistorySampleTs[CITY_COUNT][TEMP_HISTORY_SIZE] = {};
-uint8_t g_tempHistoryHead[CITY_COUNT] = {};
-uint8_t g_tempHistoryCount[CITY_COUNT] = {};
-uint32_t g_tempHistoryLastSampleMs[CITY_COUNT] = {};
-uint32_t g_tempHistoryLastCaptureStamp[CITY_COUNT] = {};
 char g_lastStatsRenderKey[512] = "";
 char g_lastMenuRenderKey[64] = "";
 char g_lastMenuWifiKey[128] = "";
-char g_lastMenuViewKey[16] = "";
+char g_lastMenuViewKey[64] = "";
+const char *g_optionalCityStatus = "";
 char g_lastMenuColorsKey[64] = "";
 char g_lastMenuRgbKey[32] = "";
 char g_lastMenuTouchKey[24] = "";
@@ -354,7 +339,7 @@ void serviceAmbientAndWake(uint32_t nowMs);
 void serviceRescueTouch(uint32_t nowMs);
 void serviceNetworkJobs(uint32_t nowMs);
 void serviceMenuWifiScan(uint32_t nowMs);
-void serviceTimeSync(uint32_t nowMs);
+void serviceTimeSync();
 void serviceCurrentPage(uint32_t nowMs);
 void renderCurrentRescuePage();
 void drawOverlayButton(const RectangleDef &rect, const char *label, uint16_t baseColor, bool active, bool pressed);
@@ -493,18 +478,16 @@ void initRuntimeState() {
   g_wifiFallbackDhcp = false;
   g_wifiUsingStaticIp = false;
   g_wifiProfileIndex = 0xFF;
-  g_networkReady = false;
   g_runtimeWiFiConfig = {};
   g_otaInProgress = false;
   g_otaProgressPercent = 0;
   g_timeSynced = false;
+  g_timeSyncStarted = false;
   g_touchWasActive = false;
   g_touchSampleValid = false;
   g_touchX = 0;
   g_touchY = 0;
-  lastTimeSyncMillis = 0;
   g_lastClockRenderMs = 0;
-  g_lastTimeSyncAttemptMs = 0;
   g_lastDebugRenderMs = 0;
   g_nextNetworkJobSlotMs = 0;
   g_lastFullPageRenderMs = 0;
@@ -552,37 +535,14 @@ void initRuntimeState() {
   g_menuWifiScanStartedMs = 0;
   g_menuWifiScanAttempt = 0;
   g_menuWifiStatusText[0] = '\0';
-  for (uint8_t i = 0; i < CITY_COUNT; i++) {
-    g_weatherCache[i] = {};
-    g_weatherCache[i].cityIndex = i;
-    strncpy(g_weatherCache[i].cityName,
-            currentWeatherServiceGetCityNameForCity(i),
-            sizeof(g_weatherCache[i].cityName) - 1);
-    g_weatherCache[i].fetchState = FETCH_NONE;
-    g_forecastCache[i] = {};
-    g_forecastCache[i].cityIndex = i;
-    g_forecastCache[i].fetchState = FETCH_NONE;
-    g_aqiCache[i] = {};
-    g_aqiCache[i].cityIndex = i;
-    g_aqiCache[i].fetchState = FETCH_NONE;
-    g_aqiCache[i].aqi = -1;
-    g_aqiCache[i].pm25 = -1;
-    g_aqiCache[i].pm10 = -1;
-    g_tempHistoryHead[i] = 0;
-    g_tempHistoryCount[i] = 0;
-    g_tempHistoryLastSampleMs[i] = 0;
-    g_tempHistoryLastCaptureStamp[i] = 0;
-    for (uint8_t j = 0; j < TEMP_HISTORY_SIZE; j++) {
-      g_tempHistory[i][j] = NAN;
-      g_tempHistorySampleTs[i][j] = 0;
-    }
-  }
+  g_optionalCityStatus = setOptionalCityEnabled(loadOptionalCitySetting()) ? "" : "Za mało pamięci";
   aqiServiceInit();
   currentWeatherServiceInit();
   forecastServiceInit();
   radiationJobServiceInit();
   appStateInit();
   setActiveCity(0, false);
+  syncCityCacheFromAppState();
   initMenuDraftState();
 }
 
@@ -607,26 +567,12 @@ void startConnectivityServices() {
   initMenuDraftState();
 
   if (WiFi.status() == WL_CONNECTED) {
-    drawProgress("Sprawdzam DNS...", 40);
-    IPAddress dnsProbeIp;
-    g_networkReady = WiFi.hostByName("api.openweathermap.org", dnsProbeIp) == 1;
+    drawProgress("Uruchamiam OTA...", 55);
+    setupOTA();
 
-    if (g_networkReady) {
-      drawProgress("Uruchamiam OTA...", 55);
-      setupOTA();
-
-      drawProgress("Ustawiam zegarek...", 75);
-      syncTime();
-    } else {
-      log_w("WiFi polaczone, ale DNS/Internet jest niedostepny");
-      g_currentPage = PAGE_MENU;
-      g_menuScreen = MENU_WIFI;
-      g_menuWifiScreen = MENU_WIFI_HOME;
-      setMenuWifiStatus(u8"WiFi bez DNS/Internetu.");
-      invalidateMenuFull();
-    }
+    drawProgress("Ustawiam zegarek...", 75);
+    syncTime();
   } else {
-    g_networkReady = false;
     log_w("Brak WiFi, pomijam OTA/NTP");
     g_currentPage = PAGE_MENU;
     g_menuScreen = MENU_WIFI;
@@ -851,15 +797,9 @@ void clearPageSurface() {
 }
 
 void syncTime(void) {
-  g_lastTimeSyncAttemptMs = millis();
-  if (initTime()) {
-    lastTimeSyncMillis = millis();
-    setTimezone(TIMEZONE);
-    g_timeSynced = hasValidTime();
-    FW_LOG_I("Czas: %s", getCurrentTimestamp(SYSTEM_TIMESTAMP_FORMAT).c_str());
-  } else {
-    g_timeSynced = hasValidTime();
-  }
+  // SNTP ponawia próby w tle; nie czekamy na odpowiedź w wątku UI.
+  configTzTime(TIMEZONE, "pool.ntp.org", "time.google.com", "time.nist.gov");
+  g_timeSyncStarted = true;
 }
 
 void drawProgress(const char *text, int8_t percentage) {
@@ -924,6 +864,7 @@ void renderRescueStatsScreen() {
 void renderRescueDebugScreen() {
   g_currentPage = PAGE_DEBUG;
   clearPageSurface();
+  drawTextWithSmoothFont(FONT_VLW_UI_16, "Firmware " VERSION, centerWidth, 20, TC_DATUM, TFT_WHITE);
   updateRescueDebug(true);
   g_lastFullPageRenderMs = millis();
 }
@@ -947,14 +888,14 @@ void updateRescueClock() {
     }
   }
   if (dateLine.length() == 0) {
-    dateLine = "No NTP time";
+    dateLine = "Brak czasu NTP";
   }
 
   char timeRender[16] = "-- --";
   char secondsText[4] = "";
   struct tm timeinfo;
   bool colonVisible = !g_menuDraft.showSeconds;
-  if (getLocalTime(&timeinfo, 10)) {
+  if (readLocalTime(timeinfo)) {
     if (g_menuDraft.showSeconds) {
       snprintf(timeRender, sizeof(timeRender), "%02d:%02d:%02d", timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
       snprintf(secondsText, sizeof(secondsText), "%02d", timeinfo.tm_sec);
@@ -1132,6 +1073,7 @@ void updateRescueWeather(bool force) {
 
   char lineBuf[96];
   const CurrentWeatherViewState &weather = getDisplayedWeather();
+  const CityHistoryStats &history = cityRuntime(g_activeCityIndex)->historyStats;
   char iconKey[96];
   char descKey[128];
   char tempKey[128];
@@ -1181,8 +1123,8 @@ void updateRescueWeather(bool force) {
            (unsigned)weather.weatherId,
            weather.temperature,
            weather.feelsLike,
-           weather.tempMin,
-           weather.tempMax);
+           history.minTemp,
+           history.maxTemp);
 
   if (force || strcmp(tempKey, g_mainTempRenderKey) != 0) {
     tft.fillRect(96, 119, tft.width() - 96, 63, TFT_BLACK);
@@ -1194,18 +1136,15 @@ void updateRescueWeather(bool force) {
       char maxBuf[20];
       snprintf(tempBuf, sizeof(tempBuf), "%.1f°", weather.temperature);
       snprintf(feelsBuf, sizeof(feelsBuf), "%.1f°C", weather.feelsLike);
-      snprintf(minBuf, sizeof(minBuf), "%.1f°", weather.tempMin);
-      snprintf(maxBuf, sizeof(maxBuf), "%.1f°", weather.tempMax);
+      snprintf(minBuf, sizeof(minBuf), history.hasData ? "%.1f°" : "--", history.minTemp);
+      snprintf(maxBuf, sizeof(maxBuf), history.hasData ? "%.1f°" : "--", history.maxTemp);
       const int16_t tempWidth = measureTextWithSmoothFont(FONT_VLW_TEMP_48, String(tempBuf));
       const int16_t tempX = centerWidth - 26 - (tempWidth / 2);
       const int16_t feelsX = centerWidth + 62;
       const int16_t minWidth = measureTextWithSmoothFont(FONT_VLW_UI_18, minBuf);
-      const int16_t maxWidth = measureTextWithSmoothFont(FONT_VLW_UI_18, maxBuf);
       const int16_t slashWidth = measureTextWithSmoothFont(FONT_VLW_UI_18, " / ");
       const int16_t twoCharOffset = measureTextWithSmoothFont(FONT_VLW_UI_18, "00");
       const int16_t arrowWidth = 10;
-      const int16_t minSegmentWidth = arrowWidth + minWidth;
-      const int16_t maxSegmentWidth = arrowWidth + maxWidth;
       const int16_t minMaxX = feelsX - 4 - twoCharOffset;
       const int16_t minArrowY = 166;
       const int16_t minTextX = minMaxX + arrowWidth;
@@ -1419,7 +1358,7 @@ void updateRescueForecast(bool force) {
 }
 
 void setActiveCity(uint8_t cityIndex, bool forceRender) {
-  if (cityIndex >= CITY_COUNT) {
+  if (cityRuntime(cityIndex) == nullptr) {
     return;
   }
 
@@ -1440,7 +1379,7 @@ void navigateToPage(AppPage page, int8_t cityIndex) {
   g_navOverlayVisible = false;
   resetTouchInteractionState();
   g_touchConsumeUntilRelease = true;
-  if (cityIndex >= 0 && cityIndex < (int8_t)CITY_COUNT) {
+  if (cityIndex >= 0 && cityIndex < (int8_t)activeCityCount()) {
     setActiveCity((uint8_t)cityIndex, false);
   }
   g_currentPage = page;
@@ -1453,14 +1392,14 @@ void navigateToPage(AppPage page, int8_t cityIndex) {
 }
 
 void syncCityCacheFromAppState() {
-  for (uint8_t cityIndex = 0; cityIndex < CITY_COUNT; cityIndex++) {
+  for (uint8_t cityIndex = 0; cityIndex < activeCityCount(); cityIndex++) {
     const OpenWeatherMapCurrentData *data = currentWeatherServiceGetDataForCity(cityIndex);
-    CurrentWeatherViewState &weather = g_weatherCache[cityIndex];
+    CurrentWeatherViewState &weather = cityRuntime(cityIndex)->weatherView;
     weather.cityIndex = cityIndex;
     weather.fetchState = currentWeatherServiceGetStateForCity(cityIndex);
     weather.ageSeconds = currentWeatherServiceGetAgeSecondsForCity(cityIndex, millis());
+    weather.hasData = data != nullptr;
     if (data != nullptr) {
-      weather.hasData = true;
       strncpy(weather.cityName, data->cityName.c_str(), sizeof(weather.cityName) - 1);
       weather.cityName[sizeof(weather.cityName) - 1] = '\0';
       strncpy(weather.description, data->description.c_str(), sizeof(weather.description) - 1);
@@ -1470,21 +1409,19 @@ void syncCityCacheFromAppState() {
       weather.weatherId = data->weatherId;
       weather.temperature = data->temp;
       weather.feelsLike = data->feelsLike;
-      weather.tempMin = data->tempMin;
-      weather.tempMax = data->tempMax;
       weather.observationTime = data->observationTime;
       weather.humidity = data->humidity;
       weather.pressure = data->pressure;
       weather.windSpeed = data->windSpeed;
       weather.sunrise = data->sunrise;
       weather.sunset = data->sunset;
+    } else {
+      strncpy(weather.cityName, CITY_FALLBACK_NAMES[cityIndex], sizeof(weather.cityName) - 1);
     }
   }
 
-  const AppState *appState = getAppState();
-
-  for (uint8_t cityIndex = 0; cityIndex < CITY_COUNT; cityIndex++) {
-    ForecastViewState &forecast = g_forecastCache[cityIndex];
+  for (uint8_t cityIndex = 0; cityIndex < activeCityCount(); cityIndex++) {
+    ForecastViewState &forecast = cityRuntime(cityIndex)->forecastView;
     forecast.cityIndex = cityIndex;
     forecast.fetchState = forecastServiceGetStateForCity(cityIndex);
     forecast.itemCount = forecastServiceGetCountForCity(cityIndex);
@@ -1505,7 +1442,7 @@ void syncCityCacheFromAppState() {
       }
     }
 
-    AqiViewState &aqi = g_aqiCache[cityIndex];
+    AqiViewState &aqi = cityRuntime(cityIndex)->aqiView;
     aqi.cityIndex = cityIndex;
     aqi.fetchState = aqiServiceGetStateForCity(cityIndex);
     aqi.ageSeconds = aqiServiceGetAgeSecondsForCity(cityIndex, millis());
@@ -1526,15 +1463,15 @@ void syncCityCacheFromAppState() {
 }
 
 const CurrentWeatherViewState& getDisplayedWeather() {
-  return g_weatherCache[g_activeCityIndex];
+  return cityRuntime(g_activeCityIndex)->weatherView;
 }
 
 const ForecastViewState& getDisplayedForecast() {
-  return g_forecastCache[g_activeCityIndex];
+  return cityRuntime(g_activeCityIndex)->forecastView;
 }
 
 const AqiViewState& getDisplayedAqi() {
-  return g_aqiCache[g_activeCityIndex];
+  return cityRuntime(g_activeCityIndex)->aqiView;
 }
 
 void advanceRescueScreen() {
@@ -1745,12 +1682,10 @@ const char* getMenuWifiApplyErrorText(MenuWifiApplyResult result) {
 MenuWifiApplyResult applyMenuWifiDraftToRuntime() {
   RuntimeWiFiConfig previousConfig = g_runtimeWiFiConfig;
   const bool hadPreviousConfig = isRuntimeWiFiConfigUsable();
-  const bool previousNetworkReady = g_networkReady;
 
   storeMenuDraftToRuntimeConfig();
   if (!isRuntimeWiFiConfigUsable()) {
     g_runtimeWiFiConfig = previousConfig;
-    g_networkReady = previousNetworkReady;
     return MENU_WIFI_APPLY_EMPTY;
   }
 
@@ -1765,7 +1700,6 @@ MenuWifiApplyResult applyMenuWifiDraftToRuntime() {
     IPAddress dnsProbeIp;
     if (WiFi.status() == WL_CONNECTED && WiFi.hostByName("pool.ntp.org", dnsProbeIp) != 1) {
       log_w("[WIFI] DNS probe failed after connect");
-      g_networkReady = false;
       g_runtimeWiFiConfig = previousConfig;
       WiFi.disconnect(true, true);
       delay(200);
@@ -1780,7 +1714,6 @@ MenuWifiApplyResult applyMenuWifiDraftToRuntime() {
       }
       return MENU_WIFI_APPLY_DNS;
     }
-    g_networkReady = true;
     if (WiFi.status() == WL_CONNECTED) {
       setupOTA();
       syncTime();
@@ -1789,14 +1722,12 @@ MenuWifiApplyResult applyMenuWifiDraftToRuntime() {
   }
 
   log_w("[WIFI] runtime config failed, restoring previous connection");
-  g_networkReady = false;
   wl_status_t failedStatus = WiFi.status();
   g_runtimeWiFiConfig = previousConfig;
   WiFi.disconnect(true, true);
   delay(200);
   if (hadPreviousConfig && isRuntimeWiFiConfigUsable()) {
     if (connectUsingRuntimeConfig()) {
-      g_networkReady = previousNetworkReady;
       if (WiFi.status() == WL_CONNECTED) {
         setupOTA();
         syncTime();
@@ -1804,7 +1735,6 @@ MenuWifiApplyResult applyMenuWifiDraftToRuntime() {
     }
   } else {
     startWiFi();
-    g_networkReady = previousNetworkReady && WiFi.status() == WL_CONNECTED;
     if (WiFi.status() == WL_CONNECTED) {
       setupOTA();
       syncTime();
@@ -2018,7 +1948,7 @@ void drawMenuColorSwatch(uint8_t index, bool selected) {
   const RectangleDef rect = getMenuPaletteRect(index);
   const uint16_t color = getMenuPaletteColor(index);
   bool occupiedByOtherCity = false;
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
+  for (uint8_t city = 0; city < activeCityCount(); city++) {
     if (city != g_menuColorsSelectedCity && g_cityUiColors[city] == color) {
       occupiedByOtherCity = true;
       break;
@@ -2858,6 +2788,7 @@ int16_t getMenuPressedTargetAt(uint16_t x, uint16_t y) {
     if (pointInRect(x, y, MENU_VIEW_SUN_BOX)) return 22;
     if (pointInRect(x, y, MENU_VIEW_AQI_BOX)) return 23;
     if (pointInRect(x, y, MENU_VIEW_RAD_BOX)) return 24;
+    if (pointInRect(x, y, MENU_VIEW_OPTIONAL_CITY_ROW)) return 25;
     return 0;
   }
 
@@ -2871,7 +2802,7 @@ int16_t getMenuPressedTargetAt(uint16_t x, uint16_t y) {
   if (g_menuScreen == MENU_COLORS) {
     if (pointInRect(x, y, MENU_COLORS_CITY0_BOX)) return 40;
     if (pointInRect(x, y, MENU_COLORS_CITY1_BOX)) return 41;
-    if (pointInRect(x, y, MENU_COLORS_CITY2_BOX)) return 42;
+    if (cityRuntime(OPTIONAL_CITY_INDEX) && pointInRect(x, y, MENU_COLORS_CITY2_BOX)) return 42;
     if (pointInRect(x, y, MENU_COLORS_DEFAULTS_BUTTON)) return 43;
     for (uint8_t i = 0; i < getMenuPaletteColorCount(); i++) {
       if (pointInRect(x, y, getMenuPaletteRect(i))) return (int16_t)(50 + i);
@@ -2880,6 +2811,37 @@ int16_t getMenuPressedTargetAt(uint16_t x, uint16_t y) {
   }
 
   return 0;
+}
+
+static void toggleOptionalCity() {
+  const bool enable = cityRuntime(OPTIONAL_CITY_INDEX) == nullptr;
+  if (!enable && g_activeCityIndex == OPTIONAL_CITY_INDEX) {
+    setActiveCity(0, false);
+  }
+  if (!setOptionalCityEnabled(enable)) {
+    g_optionalCityStatus = "Za mało pamięci";
+    return;
+  }
+  if (!enable && g_menuColorsSelectedCity == OPTIONAL_CITY_INDEX) {
+    g_menuColorsSelectedCity = 0;
+  }
+  if (enable) {
+    uint16_t &color = g_cityUiColors[OPTIONAL_CITY_INDEX];
+    if (color == g_cityUiColors[0] || color == g_cityUiColors[1]) {
+      for (uint8_t i = 0; i < getMenuPaletteColorCount(); ++i) {
+        const uint16_t candidate = getMenuPaletteColor(i);
+        if (candidate != g_cityUiColors[0] && candidate != g_cityUiColors[1]) {
+          color = candidate;
+          g_menuDraft.cityColors[OPTIONAL_CITY_INDEX] = color;
+          break;
+        }
+      }
+    }
+  }
+  appStateUpdate(millis());
+  syncCityCacheFromAppState();
+  g_lastStatsRenderKey[0] = '\0';
+  g_optionalCityStatus = saveOptionalCitySetting(enable) ? "" : "Nie zapisano ustawienia";
 }
 
 void handleMenuPressedTargetRelease(int16_t target) {
@@ -2946,6 +2908,7 @@ void handleMenuPressedTargetRelease(int16_t target) {
     else if (target == 22) g_menuDraft.showSun = !g_menuDraft.showSun;
     else if (target == 23) g_menuDraft.showAqi = !g_menuDraft.showAqi;
     else if (target == 24) g_menuDraft.showRad = !g_menuDraft.showRad;
+    else if (target == 25) toggleOptionalCity();
     else return;
     invalidateMenuScreen(MENU_VIEW, false, true);
     updateRescueMenu(false);
@@ -2963,7 +2926,7 @@ void handleMenuPressedTargetRelease(int16_t target) {
   }
 
   if (g_menuScreen == MENU_COLORS) {
-    if (target >= 40 && target <= 42) {
+    if (target >= 40 && target < 40 + activeCityCount()) {
       g_menuColorsSelectedCity = (uint8_t)(target - 40);
       g_menuColorsStatusText[0] = '\0';
       invalidateMenuScreen(MENU_COLORS, false, true);
@@ -2993,7 +2956,7 @@ void handleMenuPressedTargetRelease(int16_t target) {
     if (target >= 50 && target < (50 + getMenuPaletteColorCount())) {
       const uint16_t chosenColor = getMenuPaletteColor((uint8_t)(target - 50));
       bool colorBusy = false;
-      for (uint8_t city = 0; city < CITY_COUNT; city++) {
+      for (uint8_t city = 0; city < activeCityCount(); city++) {
         if (city != g_menuColorsSelectedCity && g_cityUiColors[city] == chosenColor) {
           colorBusy = true;
           break;
@@ -3284,7 +3247,7 @@ void drawOverlayButton(const RectangleDef &rect, const char *label, uint16_t bas
 int8_t getOverlayButtonAt(uint16_t x, uint16_t y) {
   if (pointInRect(x, y, NAV_KIELCE_BUTTON)) return 0;
   if (pointInRect(x, y, NAV_DAU_BUTTON)) return 1;
-  if (pointInRect(x, y, NAV_TARNOWITZ_BUTTON)) return 2;
+  if (cityRuntime(OPTIONAL_CITY_INDEX) && pointInRect(x, y, NAV_TARNOWITZ_BUTTON)) return OPTIONAL_CITY_INDEX;
   if (pointInRect(x, y, NAV_GRAPH_BUTTON)) return 3;
   if (pointInRect(x, y, NAV_DEBUG_BUTTON)) return 4;
   if (pointInRect(x, y, NAV_MENU_BUTTON)) return 5;
@@ -3302,13 +3265,16 @@ void renderNavOverlay() {
   tft.drawRoundRect(12, 132, 296, 164, 10, 0x4228);
   const bool activeKielce = (g_currentPage == PAGE_MAIN && g_activeCityIndex == 0);
   const bool activeRauen = (g_currentPage == PAGE_MAIN && g_activeCityIndex == 1);
-  const bool activeTarnowitz = (g_currentPage == PAGE_MAIN && g_activeCityIndex == 2);
+  const bool activeTarnowitz = (g_currentPage == PAGE_MAIN && g_activeCityIndex == OPTIONAL_CITY_INDEX);
   const bool activeGraph = (g_currentPage == PAGE_STATS);
   const bool activeDebug = (g_currentPage == PAGE_DEBUG);
   const bool activeMenu = (g_currentPage == PAGE_MENU);
   drawOverlayButton(NAV_KIELCE_BUTTON, getCityUiName(0), getCityUiColor(0), activeKielce, g_overlayPressedButton == 0);
   drawOverlayButton(NAV_DAU_BUTTON, getCityUiName(1), getCityUiColor(1), activeRauen, g_overlayPressedButton == 1);
-  drawOverlayButton(NAV_TARNOWITZ_BUTTON, getCityUiName(2), getCityUiColor(2), activeTarnowitz, g_overlayPressedButton == 2);
+  if (cityRuntime(OPTIONAL_CITY_INDEX)) {
+    drawOverlayButton(NAV_TARNOWITZ_BUTTON, getCityUiName(OPTIONAL_CITY_INDEX), getCityUiColor(OPTIONAL_CITY_INDEX),
+                      activeTarnowitz, g_overlayPressedButton == OPTIONAL_CITY_INDEX);
+  }
   drawOverlayButton(NAV_GRAPH_BUTTON, "Wykres", COLOR_GRAPH, activeGraph, g_overlayPressedButton == 3);
   drawOverlayButton(NAV_DEBUG_BUTTON, "Debug", COLOR_DEBUG, activeDebug, g_overlayPressedButton == 4);
   drawOverlayButton(NAV_MENU_BUTTON, "Menu", COLOR_MENU, activeMenu, g_overlayPressedButton == 5);
@@ -3348,8 +3314,8 @@ bool handleOverlayTap(uint16_t x, uint16_t y) {
     navigateToPage(PAGE_MAIN, 1);
     return true;
   }
-  if (selection == 2) {
-    navigateToPage(PAGE_MAIN, 2);
+  if (selection == OPTIONAL_CITY_INDEX) {
+    navigateToPage(PAGE_MAIN, OPTIONAL_CITY_INDEX);
     return true;
   }
   if (selection == 3) {
@@ -3480,20 +3446,21 @@ void updateRescueDebug(bool force) {
 
   snprintf(lineBuf, sizeof(lineBuf), "Powód resetu: %s", bootReasonText());
   drawDebugLineIfChanged(2, 124, 16, lineBuf, force);
-  char cityValue[3][96] = {};
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
-    const CurrentWeatherViewState &weather = g_weatherCache[city];
+  char cityValue[96];
+  for (uint8_t city = 0; city < activeCityCount(); city++) {
+    const CurrentWeatherViewState &weather = cityRuntime(city)->weatherView;
     if (weather.hasData) {
-      snprintf(cityValue[city], sizeof(cityValue[city]), " %.1fC (%lus)",
-               weather.temperature, (unsigned long)weather.ageSeconds);
+      snprintf(cityValue, sizeof(cityValue), " %.1fC (%lus)%s",
+               weather.temperature, (unsigned long)weather.ageSeconds,
+               weather.fetchState == FETCH_STALE ? " !" : "");
     } else {
-      snprintf(cityValue[city], sizeof(cityValue[city]), " %s", fetchStateShort(weather.fetchState));
+      snprintf(cityValue, sizeof(cityValue), " %s", fetchStateShort(weather.fetchState));
     }
 
     String seg[] = {
       String(city == 0 ? "Aktualna: " : "            "),
       String(getCityUiName(city)),
-      String(cityValue[city])
+      String(cityValue)
     };
     uint16_t colors[] = {TFT_WHITE, getCityUiColor(city), TFT_WHITE};
     String key = seg[0] + seg[1] + seg[2];
@@ -3504,17 +3471,18 @@ void updateRescueDebug(bool force) {
   uint16_t forecastCol[1 + CITY_COUNT * 3];
   forecastSeg[0] = "Prognoza: ";
   forecastCol[0] = TFT_WHITE;
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
-    const ForecastViewState &forecast = g_forecastCache[city];
+  for (uint8_t city = 0; city < activeCityCount(); city++) {
+    const ForecastViewState &forecast = cityRuntime(city)->forecastView;
     if (forecast.hasData) {
-      snprintf(cityValue[city], sizeof(cityValue[city]), " %u/%lus",
-               (unsigned)forecast.itemCount, (unsigned long)forecast.ageSeconds);
+      snprintf(cityValue, sizeof(cityValue), " %u/%lus%s",
+               (unsigned)forecast.itemCount, (unsigned long)forecast.ageSeconds,
+               forecast.fetchState == FETCH_STALE ? "!" : "");
     } else {
-      snprintf(cityValue[city], sizeof(cityValue[city]), " %s", fetchStateShort(forecast.fetchState));
+      snprintf(cityValue, sizeof(cityValue), " %s", fetchStateShort(forecast.fetchState));
     }
     const uint8_t base = 1 + city * 3;
-    forecastSeg[base + 0] = String(cityValue[city]);
-    forecastSeg[base + 1] = (city + 1 < CITY_COUNT) ? String("  ") : String("");
+    forecastSeg[base + 0] = String(cityValue);
+    forecastSeg[base + 1] = (city + 1 < activeCityCount()) ? String("  ") : String("");
     forecastSeg[base + 2] = String("");
     forecastCol[base + 0] = getCityUiColor(city);
     forecastCol[base + 1] = TFT_WHITE;
@@ -3522,25 +3490,25 @@ void updateRescueDebug(bool force) {
   }
   String forecastKey = "";
   for (const String &seg : forecastSeg) forecastKey += seg;
-  drawDebugSegmentLineIfChanged(6, 220, 14, forecastSeg, forecastCol, 1 + CITY_COUNT * 3, forecastKey.c_str(), force);
+  drawDebugSegmentLineIfChanged(6, 220, 14, forecastSeg, forecastCol, 1 + activeCityCount() * 3, forecastKey.c_str(), force);
 
   String nextSeg[1 + CITY_COUNT * 3];
   uint16_t nextCol[1 + CITY_COUNT * 3];
   nextSeg[0] = "Kolejny: ";
   nextCol[0] = TFT_WHITE;
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
-    const ForecastViewState &forecast = g_forecastCache[city];
+  for (uint8_t city = 0; city < activeCityCount(); city++) {
+    const ForecastViewState &forecast = cityRuntime(city)->forecastView;
     if (forecast.hasData && forecast.days[0].valid) {
-      snprintf(cityValue[city], sizeof(cityValue[city]), " %s %.0f/%.0fC",
+      snprintf(cityValue, sizeof(cityValue), " %s %.0f/%.0fC",
                WEEKDAYS_ABBR[forecast.days[0].weekday].c_str(),
                forecast.days[0].minTemp,
                forecast.days[0].maxTemp);
     } else {
-      snprintf(cityValue[city], sizeof(cityValue[city]), " brak");
+      snprintf(cityValue, sizeof(cityValue), " brak");
     }
     const uint8_t base = 1 + city * 3;
-    nextSeg[base + 0] = String(cityValue[city]);
-    nextSeg[base + 1] = (city + 1 < CITY_COUNT) ? String("  ") : String("");
+    nextSeg[base + 0] = String(cityValue);
+    nextSeg[base + 1] = (city + 1 < activeCityCount()) ? String("  ") : String("");
     nextSeg[base + 2] = String("");
     nextCol[base + 0] = getCityUiColor(city);
     nextCol[base + 1] = TFT_WHITE;
@@ -3548,33 +3516,33 @@ void updateRescueDebug(bool force) {
   }
   String nextKey = "";
   for (const String &seg : nextSeg) nextKey += seg;
-  drawDebugSegmentLineIfChanged(7, 244, 14, nextSeg, nextCol, 1 + CITY_COUNT * 3, nextKey.c_str(), force);
+  drawDebugSegmentLineIfChanged(7, 244, 14, nextSeg, nextCol, 1 + activeCityCount() * 3, nextKey.c_str(), force);
 
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
-    const AqiViewState &aqi = g_aqiCache[city];
+  for (uint8_t city = 0; city < activeCityCount(); city++) {
+    const AqiViewState &aqi = cityRuntime(city)->aqiView;
     if (aqi.hasData) {
-      snprintf(cityValue[city], sizeof(cityValue[city]), " AQI:%d PM2.5:%d PM10:%d age=%lus",
+      snprintf(cityValue, sizeof(cityValue), " AQI:%d PM2.5:%d PM10:%d age=%lus",
                aqi.aqi, aqi.pm25, aqi.pm10, (unsigned long)aqi.ageSeconds);
     } else {
-      snprintf(cityValue[city], sizeof(cityValue[city]), " %s", fetchStateShort(aqi.fetchState));
+      snprintf(cityValue, sizeof(cityValue), " %s", fetchStateShort(aqi.fetchState));
     }
-    String seg[] = {String("AQI: "), String(getCityUiName(city)), String(cityValue[city])};
+    String seg[] = {String("AQI: "), String(getCityUiName(city)), String(cityValue)};
     uint16_t colors[] = {TFT_WHITE, getCityUiColor(city), TFT_WHITE};
     String key = seg[0] + seg[1] + seg[2];
     drawDebugSegmentLineIfChanged(8 + city, 268 + (city * 24), 14, seg, colors, 3, key.c_str(), force);
   }
 
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
+  for (uint8_t city = 0; city < activeCityCount(); city++) {
     const char *radValue = radiationJobServiceGetDisplayForCity(city);
     const char *radDateEnd = radiationJobServiceGetDateEndForCity(city);
     const char *radSource = (city == 1) ? "BfS" : "PAA";
     char radTsBuf[20];
     shortenRadTimestamp(radDateEnd, radTsBuf, sizeof(radTsBuf));
-    snprintf(cityValue[city], sizeof(cityValue[city]), " %s %s %s",
+    snprintf(cityValue, sizeof(cityValue), " %s %s %s",
              radSource,
              (radValue != nullptr && strlen(radValue) > 0) ? radValue : "n/a",
              radTsBuf);
-    String seg[] = {String("RAD: "), String(getCityUiName(city)), String(cityValue[city])};
+    String seg[] = {String("RAD: "), String(getCityUiName(city)), String(cityValue)};
     uint16_t colors[] = {TFT_WHITE, getCityUiColor(city), TFT_WHITE};
     String key = seg[0] + seg[1] + seg[2];
     drawDebugSegmentLineIfChanged(11 + city, 340 + (city * 24), 14, seg, colors, 3, key.c_str(), force);
@@ -3616,18 +3584,7 @@ void updateRescueStats(bool force) {
     return;
   }
 
-  struct CityHistoryStats {
-    bool hasData;
-    float minTemp;
-    float maxTemp;
-    uint32_t minTs;
-    uint32_t maxTs;
-  };
-
-  auto oldestIndexFor = [](uint8_t city, uint8_t offset) -> uint8_t {
-    return (uint8_t)((g_tempHistoryHead[city] + TEMP_HISTORY_SIZE - g_tempHistoryCount[city] + offset) % TEMP_HISTORY_SIZE);
-  };
-
+  const uint8_t cityCount = activeCityCount();
   auto formatHistoryClock = [](uint32_t sampleTs, char *buf, size_t bufSize) {
     if (sampleTs == 0) {
       snprintf(buf, bufSize, "--:--");
@@ -3642,30 +3599,28 @@ void updateRescueStats(bool force) {
     strftime(buf, bufSize, UI_TIME_FORMAT_NO_SECONDS, tmInfo);
   };
 
-  auto sampleTimeForOffset = [&](uint8_t city, uint8_t offset) -> uint32_t {
-    if (g_tempHistoryCount[city] == 0) {
-      return 0;
-    }
-    const uint8_t idx = oldestIndexFor(city, offset);
-    return g_tempHistorySampleTs[city][idx];
+  auto sampleTimeForOffset = [](uint8_t city, uint8_t offset) -> uint32_t {
+    const auto &history = cityRuntime(city)->history;
+    return history.count ? history.timestamps[history.indexForOffset(offset)] : 0;
   };
 
-  CityHistoryStats stats[CITY_COUNT] = {};
-
   char renderKey[512];
-  size_t renderKeyLen = 0;
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
-    const float latestTemp = (g_tempHistoryCount[city] > 0)
-      ? g_tempHistory[city][(g_tempHistoryHead[city] + TEMP_HISTORY_SIZE - 1) % TEMP_HISTORY_SIZE]
+  size_t renderKeyLen = snprintf(renderKey, sizeof(renderKey), "%u|", (unsigned)cityCount);
+  for (uint8_t city = 0; city < cityCount; city++) {
+    const CityRuntime &runtime = *cityRuntime(city);
+    const auto &history = runtime.history;
+    const float latestTemp = (history.count > 0)
+      ? history.values[(history.head + TEMP_HISTORY_SIZE - 1) % TEMP_HISTORY_SIZE]
       : NAN;
     renderKeyLen += snprintf(renderKey + renderKeyLen,
                              sizeof(renderKey) - renderKeyLen,
-                             "%u|%u|%.1f|%lu|%lu|",
-                             g_tempHistoryHead[city],
-                             g_tempHistoryCount[city],
+                             "%u|%u|%.1f|%.1f|%lu|%lu|",
+                             history.head,
+                             history.count,
                              latestTemp,
+                             runtime.weatherView.hasData ? runtime.weatherView.temperature : NAN,
                              (unsigned long)sampleTimeForOffset(city, 0),
-                             (unsigned long)sampleTimeForOffset(city, g_tempHistoryCount[city] > 0 ? (g_tempHistoryCount[city] - 1) : 0));
+                             (unsigned long)sampleTimeForOffset(city, history.count > 0 ? (history.count - 1) : 0));
     if (renderKeyLen >= sizeof(renderKey)) {
       break;
     }
@@ -3676,16 +3631,16 @@ void updateRescueStats(bool force) {
 
   tft.fillScreen(TFT_BLACK);
   drawTextWithSmoothFont(FONT_VLW_UI_20, "Wykres temperatur", centerWidth, 14, TC_DATUM, TFT_WHITE);
-  const int16_t headerXs[CITY_COUNT] = {18, 122, 226};
+  const int16_t columnWidth = tft.width() / cityCount;
   char lineBuf[32];
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
-    drawTextWithSmoothFont(FONT_VLW_UI_14, getCityUiName(city), headerXs[city], 42, TL_DATUM, getCityUiColor(city));
-    if (g_weatherCache[city].hasData) {
-      snprintf(lineBuf, sizeof(lineBuf), "%.1fC", g_weatherCache[city].temperature);
+  for (uint8_t city = 0; city < cityCount; city++) {
+    drawTextWithSmoothFont(FONT_VLW_UI_14, getCityUiName(city), (columnWidth * city + 18), 42, TL_DATUM, getCityUiColor(city));
+    if (cityRuntime(city)->weatherView.hasData) {
+      snprintf(lineBuf, sizeof(lineBuf), "%.1fC", cityRuntime(city)->weatherView.temperature);
     } else {
       snprintf(lineBuf, sizeof(lineBuf), "--");
     }
-    drawTextWithSmoothFont(FONT_VLW_UI_14, lineBuf, headerXs[city], 60, TL_DATUM, TFT_WHITE);
+    drawTextWithSmoothFont(FONT_VLW_UI_14, lineBuf, (columnWidth * city + 18), 60, TL_DATUM, TFT_WHITE);
   }
 
   const int graphX = 34;
@@ -3698,30 +3653,11 @@ void updateRescueStats(bool force) {
 
   float minTemp = 999.0f;
   float maxTemp = -999.0f;
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
-    for (uint8_t i = 0; i < g_tempHistoryCount[city]; i++) {
-      const uint8_t idx = (g_tempHistoryHead[city] + TEMP_HISTORY_SIZE - g_tempHistoryCount[city] + i) % TEMP_HISTORY_SIZE;
-      const float v = g_tempHistory[city][idx];
-      if (!isnan(v)) {
-        if (v < minTemp) minTemp = v;
-        if (v > maxTemp) maxTemp = v;
-        if (!stats[city].hasData) {
-          stats[city].hasData = true;
-          stats[city].minTemp = v;
-          stats[city].maxTemp = v;
-          stats[city].minTs = g_tempHistorySampleTs[city][idx];
-          stats[city].maxTs = g_tempHistorySampleTs[city][idx];
-        } else {
-          if (v < stats[city].minTemp) {
-            stats[city].minTemp = v;
-            stats[city].minTs = g_tempHistorySampleTs[city][idx];
-          }
-          if (v > stats[city].maxTemp) {
-            stats[city].maxTemp = v;
-            stats[city].maxTs = g_tempHistorySampleTs[city][idx];
-          }
-        }
-      }
+  for (uint8_t city = 0; city < cityCount; city++) {
+    const auto &stats = cityRuntime(city)->historyStats;
+    if (stats.hasData) {
+      minTemp = min(minTemp, stats.minTemp);
+      maxTemp = max(maxTemp, stats.maxTemp);
     }
   }
   if (minTemp > maxTemp) {
@@ -3749,15 +3685,16 @@ void updateRescueStats(bool force) {
   }
   drawTextWithSmoothFont(FONT_VLW_UI_14, "Temp [C]", graphX, graphY - 4, BL_DATUM, TFT_DARKGREY);
 
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
+  for (uint8_t city = 0; city < cityCount; city++) {
+    const auto &history = cityRuntime(city)->history;
     const uint16_t color = getCityUiColor(city);
     int16_t prevX = -1;
     int16_t prevY = -1;
     const int slotDivisor = TEMP_HISTORY_SIZE;
-    for (uint8_t i = 0; i < g_tempHistoryCount[city]; i++) {
-      const uint8_t idx = oldestIndexFor(city, i);
-      const float v = g_tempHistory[city][idx];
-      if (isnan(v)) {
+    for (uint8_t i = 0; i < history.count; i++) {
+      const uint8_t idx = history.indexForOffset(i);
+      const float v = history.values[idx];
+      if (!isfinite(v)) {
         continue;
       }
       const int16_t x = graphX + (int32_t)i * (graphW - 1) / slotDivisor;
@@ -3782,13 +3719,14 @@ void updateRescueStats(bool force) {
   }
 
   uint8_t labelCity = 0;
-  for (uint8_t city = 1; city < CITY_COUNT; city++) {
-    if (g_tempHistoryCount[city] > g_tempHistoryCount[labelCity]) {
+  for (uint8_t city = 1; city < cityCount; city++) {
+    if (cityRuntime(city)->history.count > cityRuntime(labelCity)->history.count) {
       labelCity = city;
     }
   }
-  if (g_tempHistoryCount[labelCity] > 0) {
-    const uint8_t lastOffset = (uint8_t)(g_tempHistoryCount[labelCity] - 1U);
+  const uint8_t labelCount = cityRuntime(labelCity)->history.count;
+  if (labelCount > 0) {
+    const uint8_t lastOffset = (uint8_t)(labelCount - 1U);
     char lastTimeBuf[8];
     formatHistoryClock(sampleTimeForOffset(labelCity, lastOffset), lastTimeBuf, sizeof(lastTimeBuf));
     const int16_t lastX = graphX + (int32_t)lastOffset * (graphW - 1) / TEMP_HISTORY_SIZE;
@@ -3796,7 +3734,7 @@ void updateRescueStats(bool force) {
     const int16_t lastReservedLeft = lastX - (lastWidth / 2);
     int16_t prevRight = -32768;
 
-    for (uint8_t offset = 0; offset < g_tempHistoryCount[labelCity]; offset++) {
+    for (uint8_t offset = 0; offset < labelCount; offset++) {
       char timeBuf[8];
       formatHistoryClock(sampleTimeForOffset(labelCity, offset), timeBuf, sizeof(timeBuf));
       const int16_t x = graphX + (int32_t)offset * (graphW - 1) / TEMP_HISTORY_SIZE;
@@ -3827,23 +3765,23 @@ void updateRescueStats(bool force) {
   drawTextWithSmoothFont(FONT_VLW_UI_14, u8"24 próbki: co odśw. pogody, potem co 1h", centerWidth, graphBottomY + 50, TC_DATUM, TFT_DARKGREY);
 
   const int16_t summaryTopY = 344;
-  const int16_t summaryXs[CITY_COUNT] = {12, 114, 216};
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
-    drawTextWithSmoothFont(FONT_VLW_UI_14, getCityUiName(city), summaryXs[city], summaryTopY, TL_DATUM, getCityUiColor(city));
+  for (uint8_t city = 0; city < cityCount; city++) {
+    drawTextWithSmoothFont(FONT_VLW_UI_14, getCityUiName(city), (columnWidth * city + 12), summaryTopY, TL_DATUM, getCityUiColor(city));
   }
 
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
-    const int16_t baseX = summaryXs[city];
+  for (uint8_t city = 0; city < cityCount; city++) {
+    const int16_t baseX = (columnWidth * city + 12);
     char minBuf[24];
     char maxBuf[24];
     char minTime[8];
     char maxTime[8];
+    const auto &stats = cityRuntime(city)->historyStats;
 
-    if (stats[city].hasData) {
-      snprintf(minBuf, sizeof(minBuf), "Min %.1fC", stats[city].minTemp);
-      snprintf(maxBuf, sizeof(maxBuf), "Max %.1fC", stats[city].maxTemp);
-      formatHistoryClock(stats[city].minTs, minTime, sizeof(minTime));
-      formatHistoryClock(stats[city].maxTs, maxTime, sizeof(maxTime));
+    if (stats.hasData) {
+      snprintf(minBuf, sizeof(minBuf), "Min %.1fC", stats.minTemp);
+      snprintf(maxBuf, sizeof(maxBuf), "Max %.1fC", stats.maxTemp);
+      formatHistoryClock(stats.minTs, minTime, sizeof(minTime));
+      formatHistoryClock(stats.maxTs, maxTime, sizeof(maxTime));
     } else {
       snprintf(minBuf, sizeof(minBuf), "Min --");
       snprintf(maxBuf, sizeof(maxBuf), "Max --");
@@ -3936,15 +3874,19 @@ void updateRescueMenu(bool force) {
         drawMenuCheckbox(MENU_VIEW_SUN_BOX, "Słońce", false, TFT_WHITE);
         drawMenuCheckbox(MENU_VIEW_AQI_BOX, "AQI", false, TFT_WHITE);
         drawMenuCheckbox(MENU_VIEW_RAD_BOX, "RAD", false, TFT_WHITE);
+        drawMenuCheckbox(MENU_VIEW_OPTIONAL_CITY_BOX, "Tarnowskie Góry", false, TFT_WHITE);
       }
 
-      char viewKey[16];
-      snprintf(viewKey, sizeof(viewKey), "%u%u%u%u%u",
+      char viewKey[sizeof(g_lastMenuViewKey)];
+      const bool optionalCityEnabled = cityRuntime(OPTIONAL_CITY_INDEX) != nullptr;
+      snprintf(viewKey, sizeof(viewKey), "%u%u%u%u%u%u|%s",
                (unsigned)g_menuDraft.showSeconds,
                (unsigned)g_menuDraft.showForecast,
                (unsigned)g_menuDraft.showSun,
                (unsigned)g_menuDraft.showAqi,
-               (unsigned)g_menuDraft.showRad);
+               (unsigned)g_menuDraft.showRad,
+               (unsigned)optionalCityEnabled,
+               g_optionalCityStatus);
       if (!redrawDynamic || (!redrawStatic && strcmp(viewKey, g_lastMenuViewKey) == 0)) {
         break;
       }
@@ -3954,6 +3896,11 @@ void updateRescueMenu(bool force) {
       drawMenuCheckboxState(MENU_VIEW_SUN_BOX, g_menuDraft.showSun, TFT_WHITE);
       drawMenuCheckboxState(MENU_VIEW_AQI_BOX, g_menuDraft.showAqi, TFT_WHITE);
       drawMenuCheckboxState(MENU_VIEW_RAD_BOX, g_menuDraft.showRad, TFT_WHITE);
+      drawMenuCheckboxState(MENU_VIEW_OPTIONAL_CITY_BOX, optionalCityEnabled, TFT_WHITE);
+      tft.fillRect(22, 324, tft.width() - 44, 22, TFT_BLACK);
+      if (g_optionalCityStatus[0]) {
+        drawTextWithSmoothFont(FONT_VLW_UI_14, g_optionalCityStatus, 26, 326, TL_DATUM, TFT_ORANGE);
+      }
 
       strncpy(g_lastMenuViewKey, viewKey, sizeof(g_lastMenuViewKey) - 1);
       g_lastMenuViewKey[sizeof(g_lastMenuViewKey) - 1] = '\0';
@@ -3993,7 +3940,8 @@ void updateRescueMenu(bool force) {
       }
 
       char colorsKey[64];
-      snprintf(colorsKey, sizeof(colorsKey), "%u|%u|%u|%u|%s",
+      snprintf(colorsKey, sizeof(colorsKey), "%u|%u|%u|%u|%u|%s",
+               (unsigned)activeCityCount(),
                (unsigned)g_menuColorsSelectedCity,
                (unsigned)g_cityUiColors[0],
                (unsigned)g_cityUiColors[1],
@@ -4006,10 +3954,13 @@ void updateRescueMenu(bool force) {
       tft.fillRect(0, 76, tft.width(), 364, TFT_BLACK);
       drawMenuCheckbox(MENU_COLORS_CITY0_BOX, getCityUiName(0), false, getCityUiColor(0));
       drawMenuCheckbox(MENU_COLORS_CITY1_BOX, getCityUiName(1), false, getCityUiColor(1));
-      drawMenuCheckbox(MENU_COLORS_CITY2_BOX, getCityUiName(2), false, getCityUiColor(2));
       drawMenuCheckboxState(MENU_COLORS_CITY0_BOX, g_menuColorsSelectedCity == 0, getCityUiColor(0));
       drawMenuCheckboxState(MENU_COLORS_CITY1_BOX, g_menuColorsSelectedCity == 1, getCityUiColor(1));
-      drawMenuCheckboxState(MENU_COLORS_CITY2_BOX, g_menuColorsSelectedCity == 2, getCityUiColor(2));
+      if (cityRuntime(OPTIONAL_CITY_INDEX)) {
+        const uint16_t cityColor = getCityUiColor(OPTIONAL_CITY_INDEX);
+        drawMenuCheckbox(MENU_COLORS_CITY2_BOX, getCityUiName(OPTIONAL_CITY_INDEX), false, cityColor);
+        drawMenuCheckboxState(MENU_COLORS_CITY2_BOX, g_menuColorsSelectedCity == OPTIONAL_CITY_INDEX, cityColor);
+      }
 
       drawTextWithSmoothFont(FONT_VLW_UI_14, String("Paleta TFT"), 24, 158, TL_DATUM, TFT_WHITE);
       for (uint8_t i = 0; i < getMenuPaletteColorCount(); i++) {
@@ -4161,49 +4112,52 @@ void renderCurrentRescuePage() {
 }
 
 void sampleTemperatureHistory(uint32_t nowMs) {
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
-    const CurrentWeatherViewState &weather = g_weatherCache[city];
-    if (!weather.hasData) {
+  for (uint8_t city = 0; city < activeCityCount(); city++) {
+    CityRuntime &runtime = *cityRuntime(city);
+    auto &history = runtime.history;
+    const auto &weather = runtime.weatherView;
+    if (!weather.hasData || !isfinite(weather.temperature)) {
       continue;
     }
 
     const uint32_t updateStamp = currentWeatherServiceGetLastSuccessMsForCity(city);
-    if (updateStamp == 0 || updateStamp == g_tempHistoryLastCaptureStamp[city]) {
+    if (updateStamp == 0 || updateStamp == history.lastCaptureStamp) {
       continue;
     }
 
-    const bool bootstrapPhase = g_tempHistoryCount[city] < TEMP_HISTORY_SIZE;
-    if (!bootstrapPhase && g_tempHistoryCount[city] > 0) {
+    const bool bootstrapPhase = history.count < TEMP_HISTORY_SIZE;
+    if (!bootstrapPhase && history.count > 0) {
       const uint8_t lastIdx =
-        (uint8_t)((g_tempHistoryHead[city] + TEMP_HISTORY_SIZE - 1U) % TEMP_HISTORY_SIZE);
-      const uint32_t lastSampleTs = g_tempHistorySampleTs[city][lastIdx];
+        (uint8_t)((history.head + TEMP_HISTORY_SIZE - 1U) % TEMP_HISTORY_SIZE);
+      const uint32_t lastSampleTs = history.timestamps[lastIdx];
       const uint32_t currentSampleTs =
         weather.observationTime > 0 ? weather.observationTime :
         (hasValidTime() ? (uint32_t)time(nullptr) : 0U);
 
       if (lastSampleTs > 0 && currentSampleTs > 0 &&
           (currentSampleTs - lastSampleTs) < (TEMP_HISTORY_INTERVAL_MS / 1000UL)) {
-        g_tempHistoryLastCaptureStamp[city] = updateStamp;
+        history.lastCaptureStamp = updateStamp;
         continue;
       }
       if (lastSampleTs == 0 &&
-          (nowMs - g_tempHistoryLastSampleMs[city]) < TEMP_HISTORY_INTERVAL_MS) {
-        g_tempHistoryLastCaptureStamp[city] = updateStamp;
+          (nowMs - history.lastSampleMs) < TEMP_HISTORY_INTERVAL_MS) {
+        history.lastCaptureStamp = updateStamp;
         continue;
       }
     }
 
-    const uint8_t head = g_tempHistoryHead[city];
-    g_tempHistory[city][head] = weather.temperature;
-    g_tempHistorySampleTs[city][head] =
+    const uint8_t head = history.head;
+    history.values[head] = weather.temperature;
+    history.timestamps[head] =
       weather.observationTime > 0 ? weather.observationTime :
       (hasValidTime() ? (uint32_t)time(nullptr) : 0U);
-    g_tempHistoryHead[city] = (uint8_t)((g_tempHistoryHead[city] + 1U) % TEMP_HISTORY_SIZE);
-    if (g_tempHistoryCount[city] < TEMP_HISTORY_SIZE) {
-      g_tempHistoryCount[city]++;
+    history.head = (uint8_t)((history.head + 1U) % TEMP_HISTORY_SIZE);
+    if (history.count < TEMP_HISTORY_SIZE) {
+      history.count++;
     }
-    g_tempHistoryLastSampleMs[city] = nowMs;
-    g_tempHistoryLastCaptureStamp[city] = updateStamp;
+    history.lastSampleMs = nowMs;
+    history.lastCaptureStamp = updateStamp;
+    updateHistoryStats(runtime);
   }
 }
 
@@ -4403,66 +4357,46 @@ void serviceNetworkJobs(uint32_t nowMs) {
     return;
   }
 
-  if (WiFi.status() != WL_CONNECTED) {
-    g_networkReady = false;
-  }
-  if (!g_networkReady) {
-    g_nextNetworkJobSlotMs = nowMs + NETWORK_JOB_SLOT_MS;
+  if ((int32_t)(nowMs - g_nextNetworkJobSlotMs) < 0) {
     return;
   }
 
-  if (nowMs >= g_nextNetworkJobSlotMs) {
-    switch (g_nextNetworkJobIndex) {
-      case 0:
-        currentWeatherServiceUpdate(nowMs);
-        break;
-      case 1:
-        forecastServiceUpdate(nowMs);
-        break;
-      case 2:
-        aqiServiceUpdate(nowMs);
-        break;
-      case 3:
-        radiationJobServiceUpdate(nowMs);
-        break;
-      default:
-        break;
-    }
-
-    g_nextNetworkJobIndex = (uint8_t)((g_nextNetworkJobIndex + 1U) % 4U);
-    g_nextNetworkJobSlotMs = millis() + NETWORK_JOB_SLOT_MS;
+  // Serwisy sprawdzają bieżące Wi-Fi przed HTTP, ale postarzają cache także offline.
+  switch (g_nextNetworkJobIndex) {
+    case 0:
+      currentWeatherServiceUpdate(nowMs);
+      break;
+    case 1:
+      forecastServiceUpdate(nowMs);
+      break;
+    case 2:
+      aqiServiceUpdate(nowMs);
+      break;
+    case 3:
+      radiationJobServiceUpdate(nowMs);
+      break;
+    default:
+      break;
   }
 
-  appStateUpdate(nowMs);
+  const uint32_t finishedMs = millis();
+  g_nextNetworkJobIndex = (uint8_t)((g_nextNetworkJobIndex + 1U) % 4U);
+  g_nextNetworkJobSlotMs = finishedMs + NETWORK_JOB_SLOT_MS;
+  appStateUpdate(finishedMs);
   syncCityCacheFromAppState();
-  sampleTemperatureHistory(nowMs);
+  sampleTemperatureHistory(finishedMs);
 }
 
-void serviceTimeSync(uint32_t nowMs) {
+void serviceTimeSync() {
   if (WiFi.status() != WL_CONNECTED) {
-    if (g_timeSynced) {
-      g_timeSynced = false;
-      if (g_currentPage == PAGE_MAIN) {
-        invalidateMainSectionCaches(false, true);
-      } else if (g_currentPage == PAGE_DEBUG) {
-        updateRescueDebug(true);
-      }
-    }
-    return;
+    g_timeSyncStarted = false;
+  } else if (!g_timeSyncStarted) {
+    syncTime();
   }
 
   const bool timeValidNow = hasValidTime();
   if (timeValidNow != g_timeSynced) {
     g_timeSynced = timeValidNow;
-    if (g_currentPage == PAGE_MAIN) {
-      invalidateMainSectionCaches(false, true);
-    } else if (g_currentPage == PAGE_DEBUG) {
-      updateRescueDebug(true);
-    }
-  }
-
-  if (!g_timeSynced && (nowMs - g_lastTimeSyncAttemptMs) >= 30000U) {
-    syncTime();
     if (g_currentPage == PAGE_MAIN) {
       invalidateMainSectionCaches(false, true);
     } else if (g_currentPage == PAGE_DEBUG) {
@@ -4502,7 +4436,7 @@ void serviceRescueUi() {
   serviceRescueTouch(nowMs);
   serviceNetworkJobs(nowMs);
   serviceMenuWifiScan(nowMs);
-  serviceTimeSync(nowMs);
+  serviceTimeSync();
   serviceCurrentPage(nowMs);
 }
 

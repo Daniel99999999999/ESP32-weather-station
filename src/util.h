@@ -18,10 +18,9 @@ DayForecast* calculateDayForecasts(OpenWeatherMapForecastData *forecasts);
 uint8_t getCurrentWeekday();
 String getCurrentTimestamp(const char *format);
 bool hasValidTime();
-bool initTime();
+bool readLocalTime(struct tm &timeinfo);
 void logBanner();
 void logMemoryStats();
-void setTimezone(const char *timezone);
 int days_from_epoch(int year, int month, int day);
 time_t parseIso8601ToEpoch(const String &ts);
 

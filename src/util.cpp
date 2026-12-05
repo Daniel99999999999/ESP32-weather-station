@@ -3,6 +3,7 @@
 #include "settings.h"
 
 char timestampBuffer[64];
+static constexpr time_t MIN_VALID_TIME = 1704067200;  // 2024-01-01 UTC
 
 
 /**
@@ -55,8 +56,7 @@ DayForecast* calculateDayForecasts(OpenWeatherMapForecastData *forecasts) {
 
 uint8_t getCurrentWeekday() {
   struct tm timeinfo;
-  if (!getLocalTime(&timeinfo)) {
-    log_e("Failed to obtain time.");
+  if (!readLocalTime(timeinfo)) {
     return -1;
   }
   return timeinfo.tm_wday;
@@ -64,8 +64,7 @@ uint8_t getCurrentWeekday() {
 
 String getCurrentTimestamp(const char* format) {
   struct tm timeinfo;
-  if (!getLocalTime(&timeinfo)) {
-    log_e("Failed to obtain time.");
+  if (!readLocalTime(timeinfo)) {
     return "";
   }
   strftime(timestampBuffer, sizeof(timestampBuffer), format, &timeinfo);
@@ -73,33 +72,12 @@ String getCurrentTimestamp(const char* format) {
 }
 
 bool hasValidTime() {
-  struct tm timeinfo;
-  if (!getLocalTime(&timeinfo, 10)) {
-    return false;
-  }
-  return timeinfo.tm_year >= (2024 - 1900);
+  return time(nullptr) >= MIN_VALID_TIME;
 }
 
-boolean initTime() {
-  struct tm timeinfo;
-  const uint32_t timeoutMs = 15000;
-  const uint32_t stepMs = 500;
-  uint32_t waitedMs = 0;
-
-  FW_LOG_I("Synchronizing time.");
-  // Connect to NTP servers with 0 TZ offset, call setTimezone() later.
-  configTime(0, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");
-
-  while (waitedMs < timeoutMs) {
-    if (getLocalTime(&timeinfo, stepMs)) {
-      FW_LOG_I("UTC time: %s", getCurrentTimestamp(SYSTEM_TIMESTAMP_FORMAT).c_str());
-      return true;
-    }
-    waitedMs += stepMs;
-  }
-
-  log_e("Failed to obtain time after %lu ms.", timeoutMs);
-  return false;
+bool readLocalTime(struct tm &timeinfo) {
+  const time_t now = time(nullptr);
+  return now >= MIN_VALID_TIME && localtime_r(&now, &timeinfo) != nullptr;
 }
 
 void logBanner() {
@@ -113,13 +91,6 @@ void logMemoryStats() {
   FW_LOG_I("Free heap: %d", ESP.getFreeHeap());
   FW_LOG_I("Total PSRAM: %d", ESP.getPsramSize());
   FW_LOG_I("Free PSRAM: %d", ESP.getFreePsram());
-}
-
-void setTimezone(const char* timezone) {
-  FW_LOG_I("Setting timezone to '%s'.", timezone);
-  // Clock settings are adjusted to show the new local time
-  setenv("TZ", timezone, 1);
-  tzset();
 }
 
 // Algorithm: http://howardhinnant.github.io/date_algorithms.html

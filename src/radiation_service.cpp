@@ -6,6 +6,7 @@
 #include <TFT_eSPI.h>
 
 #include "settings.h"
+#include "city_runtime.h"
 #include "app_config.h"
 #include "ambient.h"
 #include "current_weather_service.h"
@@ -13,8 +14,6 @@
 // Snapshoty źródeł są utrzymywane poza tym modułem, ale tutaj składane są
 // w pojedynczy wynik logiczny używany przez UI i warstwę joba.
 // --- externy (stan nadal w main.cpp) ---
-extern String g_radDoseDisplay[CITY_COUNT];
-extern String g_radDateEnd[CITY_COUNT];
 
 
 static const char *PAA_LAYER_ID = "15d20873-f8a7-8899-5d69-960cc9ebbbb6";
@@ -113,9 +112,9 @@ static time_t parsePaaDateEndToEpoch(const String &ts) {
 
 // Świeżość PAA oceniamy względem końca przedziału pomiarowego.
 static bool isPaaFresh(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT || g_radDateEnd[cityIndex].length() < 16) return false;
+  if (cityRuntime(cityIndex) == nullptr || cityRuntime(cityIndex)->radiationDateEnd.length() < 16) return false;
 
-  time_t t = parsePaaDateEndToEpoch(g_radDateEnd[cityIndex]);
+  time_t t = parsePaaDateEndToEpoch(cityRuntime(cityIndex)->radiationDateEnd);
   time_t now = time(nullptr);
 
   if (t <= 0 || now <= 0) return false;
@@ -123,9 +122,9 @@ static bool isPaaFresh(uint8_t cityIndex) {
 }
 // Świeżość BfS oceniamy względem końca przedziału pomiarowego.
 static bool isBfsFresh(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT || g_radDateEnd[cityIndex].length() < 19) return false;
+  if (cityRuntime(cityIndex) == nullptr || cityRuntime(cityIndex)->radiationDateEnd.length() < 19) return false;
 
-  time_t t = parseIso8601ToEpoch(g_radDateEnd[cityIndex]);
+  time_t t = parseIso8601ToEpoch(cityRuntime(cityIndex)->radiationDateEnd);
   time_t now = time(nullptr);
 
   if (t <= 0 || now <= 0) return false;
@@ -198,7 +197,7 @@ static bool parseLastJsonFloatField(const String &json, const char *token, float
 
 // Pobiera PAA dla stacji skonfigurowanej dla wskazanego miasta.
 static void updatePaaDose(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT ||
+  if (cityRuntime(cityIndex) == nullptr ||
       RADIATION_CITY_CONFIG[cityIndex].source != RAD_PAA ||
       RADIATION_CITY_CONFIG[cityIndex].stationSelector == nullptr) {
     return;
@@ -206,8 +205,8 @@ static void updatePaaDose(uint8_t cityIndex) {
 
   const char *stationId = RADIATION_CITY_CONFIG[cityIndex].stationSelector;
 
-  g_radDoseDisplay[cityIndex] = "n/a";
-  g_radDateEnd[cityIndex] = "";
+  cityRuntime(cityIndex)->radiationDisplay = "n/a";
+  cityRuntime(cityIndex)->radiationDateEnd = "";
   g_radiationLastError[0] = '\0';
 
   if (WiFi.status() != WL_CONNECTED) {
@@ -289,14 +288,14 @@ static void updatePaaDose(uint8_t cityIndex) {
     return;
   }
 
-  g_radDateEnd[cityIndex] = dateEnd;
+  cityRuntime(cityIndex)->radiationDateEnd = dateEnd;
 
   char buf[24];
   snprintf(buf, sizeof(buf), "%.3f µSv/h", dose);
-  g_radDoseDisplay[cityIndex] = String(buf);
+  cityRuntime(cityIndex)->radiationDisplay = String(buf);
 
   const time_t now = time(nullptr);
-  const time_t measuredAt = parsePaaDateEndToEpoch(g_radDateEnd[cityIndex]);
+  const time_t measuredAt = parsePaaDateEndToEpoch(cityRuntime(cityIndex)->radiationDateEnd);
   if (now > 0 && measuredAt > 0) {
     const long ageSec = (long)difftime(now, measuredAt);
     if (ageSec < 0) {
@@ -308,20 +307,20 @@ static void updatePaaDose(uint8_t cityIndex) {
 
   FW_LOG_I("PAA %s = %s, end=%s",
            currentWeatherServiceGetCityNameForCity(cityIndex),
-           g_radDoseDisplay[cityIndex].c_str(),
-           g_radDateEnd[cityIndex].c_str());
+           cityRuntime(cityIndex)->radiationDisplay.c_str(),
+           cityRuntime(cityIndex)->radiationDateEnd.c_str());
 }
 
 // Pobiera BfS dla stacji skonfigurowanej dla wskazanego miasta.
 static void updateBfsDose(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT ||
+  if (cityRuntime(cityIndex) == nullptr ||
       RADIATION_CITY_CONFIG[cityIndex].source != RAD_BFS ||
       RADIATION_CITY_CONFIG[cityIndex].stationSelector == nullptr) {
     return;
   }
 
-  g_radDoseDisplay[cityIndex] = "n/a";
-  g_radDateEnd[cityIndex] = "";
+  cityRuntime(cityIndex)->radiationDisplay = "n/a";
+  cityRuntime(cityIndex)->radiationDateEnd = "";
   g_radiationLastError[0] = '\0';
   String ts;
 
@@ -382,19 +381,19 @@ static void updateBfsDose(uint8_t cityIndex) {
 //fixme: mioejsce?
 
   if (parseLastJsonStringField(payload, "\"end_measure\":\"", ts)) {
-    g_radDateEnd[cityIndex] = ts;
+    cityRuntime(cityIndex)->radiationDateEnd = ts;
   } else {
-    g_radDateEnd[cityIndex] = "";
+    cityRuntime(cityIndex)->radiationDateEnd = "";
     snprintf(g_radiationLastError, sizeof(g_radiationLastError), "BfS no end len=%u", payload.length());
     return;
   }
 
   char buf[24];
   snprintf(buf, sizeof(buf), "%.3f µSv/h", value);
-  g_radDoseDisplay[cityIndex] = String(buf);
+  cityRuntime(cityIndex)->radiationDisplay = String(buf);
 
   const time_t now = time(nullptr);
-  const time_t measuredAt = parseIso8601ToEpoch(g_radDateEnd[cityIndex]);
+  const time_t measuredAt = parseIso8601ToEpoch(cityRuntime(cityIndex)->radiationDateEnd);
   if (now > 0 && measuredAt > 0) {
     const long ageSec = (long)difftime(now, measuredAt);
     if (ageSec < 0) {
@@ -406,13 +405,13 @@ static void updateBfsDose(uint8_t cityIndex) {
 
   FW_LOG_I("BfS %s = %s",
            currentWeatherServiceGetCityNameForCity(cityIndex),
-           g_radDoseDisplay[cityIndex].c_str());
+           cityRuntime(cityIndex)->radiationDisplay.c_str());
 }
 
 
 // Aktualizuje radiation dla miasta, a potem wyznacza wspólny wynik do UI.
 void updateRadiationForCityIndex(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT) {
+  if (cityRuntime(cityIndex) == nullptr) {
     return;
   }
 
@@ -427,8 +426,8 @@ void updateRadiationForCityIndex(uint8_t cityIndex) {
       updateBfsDose(cityIndex);
       break;
     default:
-      g_radDoseDisplay[cityIndex] = "n/a";
-      g_radDateEnd[cityIndex] = "";
+      cityRuntime(cityIndex)->radiationDisplay = "n/a";
+      cityRuntime(cityIndex)->radiationDateEnd = "";
       snprintf(g_radiationLastError, sizeof(g_radiationLastError), "RAD no station");
       break;
   }
@@ -438,11 +437,8 @@ void updateRadiationForCityIndex(uint8_t cityIndex) {
   updateRadiationStatus();
   // updateRadiationLed(g_radStatus);
 
-  if (cityIndex < CITY_COUNT) {
-    FW_LOG_I("[NET] RAD done city=%u value=%s",
-             (unsigned)cityIndex,
-             g_radDoseDisplay[cityIndex].c_str());
-  }
+  FW_LOG_I("[NET] RAD done city=%u value=%s",
+           (unsigned)cityIndex, cityRuntime(cityIndex)->radiationDisplay.c_str());
 }
 
 RadiationSource g_radSource = RAD_NONE;
@@ -488,28 +484,28 @@ static uint16_t radiationColorFromDoseAndFreshness(int32_t dose_x1000, bool fres
 
 
 uint16_t getPaaColor(void) {
-  if (g_radActiveCityIndex >= CITY_COUNT ||
+  if (cityRuntime(g_radActiveCityIndex) == nullptr ||
       RADIATION_CITY_CONFIG[g_radActiveCityIndex].source != RAD_PAA) {
     return TFT_DARKGREY;
   }
   const bool fresh = isPaaFresh(g_radActiveCityIndex);
-  const int32_t dose = parseDoseToInt(g_radDoseDisplay[g_radActiveCityIndex]);
+  const int32_t dose = parseDoseToInt(cityRuntime(g_radActiveCityIndex)->radiationDisplay);
   return radiationColorFromDoseAndFreshness(dose, fresh, false);
 }
 
 uint16_t getBfsColor(void) {
-  if (g_radActiveCityIndex >= CITY_COUNT ||
+  if (cityRuntime(g_radActiveCityIndex) == nullptr ||
       RADIATION_CITY_CONFIG[g_radActiveCityIndex].source != RAD_BFS) {
     return TFT_DARKGREY;
   }
   const bool fresh = isBfsFresh(g_radActiveCityIndex);
-  const int32_t dose = parseDoseToInt(g_radDoseDisplay[g_radActiveCityIndex]);
+  const int32_t dose = parseDoseToInt(cityRuntime(g_radActiveCityIndex)->radiationDisplay);
   return radiationColorFromDoseAndFreshness(dose, fresh, true);
 }
 
 // Wybiera źródło skonfigurowane dla aktywnego miasta i ocenia świeżość próbki.
 static void selectRadiationSource(void) {
-  if (g_radActiveCityIndex >= CITY_COUNT) {
+  if (cityRuntime(g_radActiveCityIndex) == nullptr) {
     g_radSource = RAD_NONE;
     g_radDose_x1000 = -1;
     return;
@@ -529,7 +525,7 @@ static void selectRadiationSource(void) {
   }
 
   g_radDose_x1000 = fresh
-    ? parseDoseToInt(g_radDoseDisplay[g_radActiveCityIndex])
+    ? parseDoseToInt(cityRuntime(g_radActiveCityIndex)->radiationDisplay)
     : -1;
 }
 

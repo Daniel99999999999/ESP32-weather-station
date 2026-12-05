@@ -6,18 +6,10 @@
 
 #include "app_config.h"
 #include "settings.h"
+#include "city_runtime.h"
 
-// Bufory i metadane trzymane per miasto, żeby UI mogło korzystać z ostatnich
-// poprawnych danych niezależnie od tego, który ekran jest aktualnie aktywny.
-static OpenWeatherMapCurrentData s_currentWeather[CITY_COUNT] = {};
-static DataFetchState s_state[CITY_COUNT] = {};
 static uint8_t s_selectedCityIndex = 0;
 static uint8_t s_roundRobinCityIndex = 0;
-static bool s_hasData[CITY_COUNT] = {};
-static uint32_t s_lastStartMs[CITY_COUNT] = {};
-static uint32_t s_lastSuccessMs[CITY_COUNT] = {};
-static uint32_t s_lastErrorMs[CITY_COUNT] = {};
-static uint32_t s_nextAttemptMs[CITY_COUNT] = {};
 
 // Harmonogram odświeżania i retry dla bieżącej pogody.
 static const uint32_t CURRENT_WEATHER_REFRESH_MS = REFRESH_WEATHER_MIN * 60UL * 1000UL;
@@ -136,7 +128,7 @@ static bool extractJsonObjectField(const String &json, const char *fieldToken, S
 // Pobiera i parsuje bieżącą pogodę dla wskazanego miasta.
 // Zwraca true tylko wtedy, gdy udało się zbudować kompletny snapshot z ważnym timestampem.
 static bool fetchCurrentWeather(OpenWeatherMapCurrentData &outData, uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT) {
+  if (cityRuntime(cityIndex) == nullptr) {
     return false;
   }
 
@@ -188,29 +180,24 @@ static bool fetchCurrentWeather(OpenWeatherMapCurrentData &outData, uint8_t city
   ok &= parseJsonStringField(payload, "\"icon\":\"", icon);
   ok &= extractJsonObjectField(payload, "\"main\"", mainBlock);
   ok &= parseJsonFloatField(mainBlock, "\"temp\":", outData.temp);
+  ok &= isfinite(outData.temp);
   ok &= parseJsonFloatField(mainBlock, "\"feels_like\":", outData.feelsLike);
   ok &= parseJsonUIntField(mainBlock, "\"pressure\":", pressure);
   ok &= parseJsonUIntField(mainBlock, "\"humidity\":", humidity);
-  outData.tempMin = NAN;
-  outData.tempMax = NAN;
-  const bool hasTempMin = parseJsonFloatField(mainBlock, "\"temp_min\":", outData.tempMin);
-  const bool hasTempMax = parseJsonFloatField(mainBlock, "\"temp_max\":", outData.tempMax);
-  ok &= hasTempMin && hasTempMax;
-  ok &= isfinite(outData.tempMin) && isfinite(outData.tempMax);
-  ok &= outData.tempMin <= outData.tempMax;
   parseJsonUIntField(payload, "\"visibility\":", visibility);
   parseJsonFloatField(payload, "\"speed\":", outData.windSpeed);
   parseJsonFloatField(payload, "\"deg\":", outData.windDeg);
-  parseJsonUIntField(payload, "\"dt\":", observationTime);
+  const bool hasObservationTime =
+    parseJsonUIntField(payload, "\"dt\":", observationTime) && observationTime > 0;
+  ok &= hasObservationTime;
   parseJsonUIntField(payload, "\"sunrise\":", sunrise);
   parseJsonUIntField(payload, "\"sunset\":", sunset);
   parseJsonStringField(payload, "\"name\":\"", serverCityName);
 
   if (!ok) {
-    log_e("Current weather parse error for city index %u (temp_min=%s, temp_max=%s)",
+    log_e("Current weather parse error for city index %u (dt=%s)",
           cityIndex,
-          hasTempMin ? "ok" : "missing",
-          hasTempMax ? "ok" : "missing");
+          hasObservationTime ? "ok" : "missing");
     clearCurrentWeather(outData);
     outData.cityName = CITY_FALLBACK_NAMES[cityIndex];
     return false;
@@ -228,41 +215,31 @@ static bool fetchCurrentWeather(OpenWeatherMapCurrentData &outData, uint8_t city
   if (serverCityName.length() > 0) {
     outData.cityName = serverCityName;
   }
-  FW_LOG_I("Current weather JSON temperatures for %s: temp=%.2f min=%.2f max=%.2f",
-           outData.cityName.c_str(), outData.temp, outData.tempMin, outData.tempMax);
-
-  return outData.observationTime > 0;
+  return true;
 }
 
 void currentWeatherServiceInit(void) {
   s_selectedCityIndex = 0;
   s_roundRobinCityIndex = 0;
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
-    clearCurrentWeather(s_currentWeather[city]);
-    s_state[city] = FETCH_NONE;
-    s_hasData[city] = false;
-    s_lastStartMs[city] = 0;
-    s_lastSuccessMs[city] = 0;
-    s_lastErrorMs[city] = 0;
-    s_nextAttemptMs[city] = 0;
-  }
 }
 
 // Getter bez sufiksu ForCity() ma odwoływać się do tego miasta.
 void currentWeatherServiceSetCity(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT) {
+  if (cityRuntime(cityIndex) == nullptr) {
     return;
   }
   s_selectedCityIndex = cityIndex;
 }
 
-// Serwis aktualizuje miasta round-robin, żeby oba cache żyły w tle równolegle.
+// Round-robin po włączonych miastach.
 void currentWeatherServiceUpdate(uint32_t nowMs) {
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
-    if (s_hasData[city] &&
-        (nowMs - s_lastSuccessMs[city]) > CURRENT_WEATHER_STALE_MS &&
-        s_state[city] == FETCH_OK) {
-      s_state[city] = FETCH_STALE;
+  const uint8_t cityCount = activeCityCount();
+  for (uint8_t city = 0; city < cityCount; city++) {
+    auto &cache = cityRuntime(city)->weather;
+    if (cache.hasData &&
+        (nowMs - cache.lastSuccessMs) > CURRENT_WEATHER_STALE_MS &&
+        cache.state == FETCH_OK) {
+      cache.state = FETCH_STALE;
     }
   }
 
@@ -271,14 +248,15 @@ void currentWeatherServiceUpdate(uint32_t nowMs) {
   }
 
   int8_t cityToUpdate = -1;
-  for (uint8_t step = 0; step < CITY_COUNT; step++) {
-    const uint8_t city = (uint8_t)((s_roundRobinCityIndex + step) % CITY_COUNT);
-    if (nowMs < s_nextAttemptMs[city]) {
+  for (uint8_t step = 0; step < cityCount; step++) {
+    const uint8_t city = (uint8_t)((s_roundRobinCityIndex + step) % cityCount);
+    const auto &cache = cityRuntime(city)->weather;
+    if (nowMs < cache.nextAttemptMs) {
       continue;
     }
     const bool refreshDue =
-      !s_hasData[city] || (nowMs - s_lastSuccessMs[city]) >= CURRENT_WEATHER_REFRESH_MS;
-    if (!refreshDue && s_state[city] != FETCH_ERROR) {
+      !cache.hasData || (nowMs - cache.lastSuccessMs) >= CURRENT_WEATHER_REFRESH_MS;
+    if (!refreshDue && cache.state != FETCH_ERROR) {
       continue;
     }
     cityToUpdate = (int8_t)city;
@@ -289,28 +267,29 @@ void currentWeatherServiceUpdate(uint32_t nowMs) {
   }
 
   const uint8_t city = (uint8_t)cityToUpdate;
-  s_roundRobinCityIndex = (uint8_t)((city + 1U) % CITY_COUNT);
+  s_roundRobinCityIndex = (uint8_t)((city + 1U) % cityCount);
+  auto &cache = cityRuntime(city)->weather;
 
-  s_state[city] = FETCH_RUNNING;
-  s_lastStartMs[city] = nowMs;
+  cache.state = FETCH_RUNNING;
 
   OpenWeatherMapCurrentData nextData = {};
-  if (fetchCurrentWeather(nextData, city)) {
-    s_currentWeather[city] = nextData;
-    s_hasData[city] = true;
-    s_lastSuccessMs[city] = nowMs;
-    s_state[city] = FETCH_OK;
-    s_nextAttemptMs[city] = nowMs + CURRENT_WEATHER_REFRESH_MS;
+  const bool fetched = fetchCurrentWeather(nextData, city);
+  const uint32_t finishedMs = millis();
+  if (fetched) {
+    cache.data = nextData;
+    cache.hasData = true;
+    cache.lastSuccessMs = finishedMs;
+    cache.state = FETCH_OK;
+    cache.nextAttemptMs = finishedMs + CURRENT_WEATHER_REFRESH_MS;
     FW_LOG_I("Current weather updated for %s temp=%.1f weatherId=%u",
-          s_currentWeather[city].cityName.c_str(),
-          s_currentWeather[city].temp,
-          s_currentWeather[city].weatherId);
+          cache.data.cityName.c_str(),
+          cache.data.temp,
+          cache.data.weatherId);
     return;
   }
 
-  s_lastErrorMs[city] = nowMs;
-  s_state[city] = s_hasData[city] ? FETCH_STALE : FETCH_ERROR;
-  s_nextAttemptMs[city] = nowMs + CURRENT_WEATHER_RETRY_MS;
+  cache.state = cache.hasData ? FETCH_STALE : FETCH_ERROR;
+  cache.nextAttemptMs = finishedMs + CURRENT_WEATHER_RETRY_MS;
 }
 
 DataFetchState currentWeatherServiceGetState(void) {
@@ -318,10 +297,10 @@ DataFetchState currentWeatherServiceGetState(void) {
 }
 
 DataFetchState currentWeatherServiceGetStateForCity(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT) {
+  if (cityRuntime(cityIndex) == nullptr) {
     return FETCH_NONE;
   }
-  return s_state[cityIndex];
+  return cityRuntime(cityIndex)->weather.state;
 }
 
 const char* currentWeatherServiceGetStateLabel(void) {
@@ -340,10 +319,10 @@ const OpenWeatherMapCurrentData* currentWeatherServiceGetData(void) {
 }
 
 const OpenWeatherMapCurrentData* currentWeatherServiceGetDataForCity(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT || !s_hasData[cityIndex]) {
+  if (cityRuntime(cityIndex) == nullptr || !cityRuntime(cityIndex)->weather.hasData) {
     return nullptr;
   }
-  return &s_currentWeather[cityIndex];
+  return &cityRuntime(cityIndex)->weather.data;
 }
 
 const char* currentWeatherServiceGetCityName(void) {
@@ -351,11 +330,11 @@ const char* currentWeatherServiceGetCityName(void) {
 }
 
 const char* currentWeatherServiceGetCityNameForCity(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT) {
+  if (cityRuntime(cityIndex) == nullptr) {
     return "n/a";
   }
-  if (s_hasData[cityIndex] && s_currentWeather[cityIndex].cityName.length() > 0) {
-    return s_currentWeather[cityIndex].cityName.c_str();
+  if (cityRuntime(cityIndex)->weather.hasData && cityRuntime(cityIndex)->weather.data.cityName.length() > 0) {
+    return cityRuntime(cityIndex)->weather.data.cityName.c_str();
   }
   return CITY_FALLBACK_NAMES[cityIndex];
 }
@@ -369,7 +348,7 @@ bool currentWeatherServiceHasData(void) {
 }
 
 bool currentWeatherServiceHasDataForCity(uint8_t cityIndex) {
-  return cityIndex < CITY_COUNT && s_hasData[cityIndex];
+  return cityRuntime(cityIndex) != nullptr && cityRuntime(cityIndex)->weather.hasData;
 }
 
 uint32_t currentWeatherServiceGetAgeSeconds(uint32_t nowMs) {
@@ -377,15 +356,15 @@ uint32_t currentWeatherServiceGetAgeSeconds(uint32_t nowMs) {
 }
 
 uint32_t currentWeatherServiceGetAgeSecondsForCity(uint8_t cityIndex, uint32_t nowMs) {
-  if (cityIndex >= CITY_COUNT || !s_hasData[cityIndex] || s_lastSuccessMs[cityIndex] == 0) {
+  if (cityRuntime(cityIndex) == nullptr || !cityRuntime(cityIndex)->weather.hasData || cityRuntime(cityIndex)->weather.lastSuccessMs == 0) {
     return 0;
   }
-  return (nowMs - s_lastSuccessMs[cityIndex]) / 1000UL;
+  return (nowMs - cityRuntime(cityIndex)->weather.lastSuccessMs) / 1000UL;
 }
 
 uint32_t currentWeatherServiceGetLastSuccessMsForCity(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT) {
+  if (cityRuntime(cityIndex) == nullptr) {
     return 0;
   }
-  return s_lastSuccessMs[cityIndex];
+  return cityRuntime(cityIndex)->weather.lastSuccessMs;
 }

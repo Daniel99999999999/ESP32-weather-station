@@ -14,8 +14,6 @@ typedef struct {
   uint16_t weatherId;
   float temperature;
   float feelsLike;
-  float tempMin;
-  float tempMax;
   uint32_t observationTime;
   uint8_t humidity;
   uint16_t pressure;

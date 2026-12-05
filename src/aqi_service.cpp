@@ -7,16 +7,10 @@
 #include "app_config.h"
 #include "current_weather_service.h"
 #include "settings.h"
+#include "city_runtime.h"
 
-// Cache AQI jest trzymany per miasto, aby przełączanie ekranów nie wymagało
-// natychmiastowego fetchu nowego źródła danych.
-static AqiServiceData s_data[CITY_COUNT] = {};
-static DataFetchState s_state[CITY_COUNT] = {};
 static uint8_t s_selectedCityIndex = 0;
 static uint8_t s_roundRobinCityIndex = 0;
-static bool s_hasData[CITY_COUNT] = {};
-static uint32_t s_lastSuccessMs[CITY_COUNT] = {};
-static uint32_t s_nextAttemptMs[CITY_COUNT] = {};
 
 // Harmonogram odświeżania i retry dla AQI.
 static const uint32_t AQI_REFRESH_MS = REFRESH_AQI_MIN * 60UL * 1000UL;
@@ -130,7 +124,7 @@ static bool fetchAqiFromPath(AqiServiceData &outData, const String &path) {
 
 // Próbuje pobrać AQI najpierw po station id, a potem po nazwie miasta jako fallback.
 static bool fetchAqi(AqiServiceData &outData, uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT) {
+  if (cityRuntime(cityIndex) == nullptr) {
     return false;
   }
 
@@ -151,30 +145,25 @@ static bool fetchAqi(AqiServiceData &outData, uint8_t cityIndex) {
 void aqiServiceInit(void) {
   s_selectedCityIndex = 0;
   s_roundRobinCityIndex = 0;
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
-    s_data[city] = {-1, -1, -1};
-    s_state[city] = FETCH_NONE;
-    s_hasData[city] = false;
-    s_lastSuccessMs[city] = 0;
-    s_nextAttemptMs[city] = 0;
-  }
 }
 
 // Getter bez sufiksu ForCity() ma odwoływać się do tego miasta.
 void aqiServiceSetCity(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT) {
+  if (cityRuntime(cityIndex) == nullptr) {
     return;
   }
   s_selectedCityIndex = cityIndex;
 }
 
-// Serwis aktualizuje miasta round-robin, żeby oba cache AQI żyły równolegle w tle.
+// Round-robin po włączonych miastach.
 void aqiServiceUpdate(uint32_t nowMs) {
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
-    if (s_hasData[city] &&
-        (nowMs - s_lastSuccessMs[city]) > AQI_STALE_MS &&
-        s_state[city] == FETCH_OK) {
-      s_state[city] = FETCH_STALE;
+  const uint8_t cityCount = activeCityCount();
+  for (uint8_t city = 0; city < cityCount; city++) {
+    auto &cache = cityRuntime(city)->aqi;
+    if (cache.hasData &&
+        (nowMs - cache.lastSuccessMs) > AQI_STALE_MS &&
+        cache.state == FETCH_OK) {
+      cache.state = FETCH_STALE;
     }
   }
 
@@ -183,14 +172,15 @@ void aqiServiceUpdate(uint32_t nowMs) {
   }
 
   int8_t cityToUpdate = -1;
-  for (uint8_t step = 0; step < CITY_COUNT; step++) {
-    const uint8_t city = (uint8_t)((s_roundRobinCityIndex + step) % CITY_COUNT);
-    if (nowMs < s_nextAttemptMs[city]) {
+  for (uint8_t step = 0; step < cityCount; step++) {
+    const uint8_t city = (uint8_t)((s_roundRobinCityIndex + step) % cityCount);
+    const auto &cache = cityRuntime(city)->aqi;
+    if (nowMs < cache.nextAttemptMs) {
       continue;
     }
     const bool refreshDue =
-      !s_hasData[city] || (nowMs - s_lastSuccessMs[city]) >= AQI_REFRESH_MS;
-    if (!refreshDue && s_state[city] != FETCH_ERROR) {
+      !cache.hasData || (nowMs - cache.lastSuccessMs) >= AQI_REFRESH_MS;
+    if (!refreshDue && cache.state != FETCH_ERROR) {
       continue;
     }
     cityToUpdate = (int8_t)city;
@@ -201,26 +191,27 @@ void aqiServiceUpdate(uint32_t nowMs) {
   }
 
   const uint8_t city = (uint8_t)cityToUpdate;
-  s_roundRobinCityIndex = (uint8_t)((city + 1U) % CITY_COUNT);
-  s_state[city] = FETCH_RUNNING;
+  s_roundRobinCityIndex = (uint8_t)((city + 1U) % cityCount);
+  auto &cache = cityRuntime(city)->aqi;
+  cache.state = FETCH_RUNNING;
 
   AqiServiceData nextData = {-1, -1, -1};
   if (fetchAqi(nextData, city)) {
-    s_data[city] = nextData;
-    s_hasData[city] = true;
-    s_lastSuccessMs[city] = nowMs;
-    s_state[city] = FETCH_OK;
-    s_nextAttemptMs[city] = nowMs + AQI_REFRESH_MS;
+    cache.data = nextData;
+    cache.hasData = true;
+    cache.lastSuccessMs = nowMs;
+    cache.state = FETCH_OK;
+    cache.nextAttemptMs = nowMs + AQI_REFRESH_MS;
     FW_LOG_I("AQI updated for %s aqi=%d pm25=%d pm10=%d",
           currentWeatherServiceGetCityNameForCity(city),
-          s_data[city].aqi,
-          s_data[city].pm25,
-          s_data[city].pm10);
+          cache.data.aqi,
+          cache.data.pm25,
+          cache.data.pm10);
     return;
   }
 
-  s_state[city] = s_hasData[city] ? FETCH_STALE : FETCH_ERROR;
-  s_nextAttemptMs[city] = nowMs + AQI_RETRY_MS;
+  cache.state = cache.hasData ? FETCH_STALE : FETCH_ERROR;
+  cache.nextAttemptMs = nowMs + AQI_RETRY_MS;
 }
 
 DataFetchState aqiServiceGetState(void) {
@@ -228,10 +219,10 @@ DataFetchState aqiServiceGetState(void) {
 }
 
 DataFetchState aqiServiceGetStateForCity(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT) {
+  if (cityRuntime(cityIndex) == nullptr) {
     return FETCH_NONE;
   }
-  return s_state[cityIndex];
+  return cityRuntime(cityIndex)->aqi.state;
 }
 
 const char* aqiServiceGetStateLabel(void) {
@@ -250,7 +241,7 @@ bool aqiServiceHasData(void) {
 }
 
 bool aqiServiceHasDataForCity(uint8_t cityIndex) {
-  return cityIndex < CITY_COUNT && s_hasData[cityIndex];
+  return cityRuntime(cityIndex) != nullptr && cityRuntime(cityIndex)->aqi.hasData;
 }
 
 uint8_t aqiServiceGetCityIndex(void) {
@@ -266,10 +257,10 @@ uint32_t aqiServiceGetAgeSeconds(uint32_t nowMs) {
 }
 
 uint32_t aqiServiceGetAgeSecondsForCity(uint8_t cityIndex, uint32_t nowMs) {
-  if (cityIndex >= CITY_COUNT || !s_hasData[cityIndex] || s_lastSuccessMs[cityIndex] == 0) {
+  if (cityRuntime(cityIndex) == nullptr || !cityRuntime(cityIndex)->aqi.hasData || cityRuntime(cityIndex)->aqi.lastSuccessMs == 0) {
     return 0;
   }
-  return (nowMs - s_lastSuccessMs[cityIndex]) / 1000UL;
+  return (nowMs - cityRuntime(cityIndex)->aqi.lastSuccessMs) / 1000UL;
 }
 
 const AqiServiceData* aqiServiceGetData(void) {
@@ -277,8 +268,8 @@ const AqiServiceData* aqiServiceGetData(void) {
 }
 
 const AqiServiceData* aqiServiceGetDataForCity(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT || !s_hasData[cityIndex]) {
+  if (cityRuntime(cityIndex) == nullptr || !cityRuntime(cityIndex)->aqi.hasData) {
     return nullptr;
   }
-  return &s_data[cityIndex];
+  return &cityRuntime(cityIndex)->aqi.data;
 }

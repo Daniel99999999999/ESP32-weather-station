@@ -58,8 +58,6 @@ void appStateUpdate(uint32_t nowMs) {
     weather.weatherId = 0;
     weather.temperature = 0.0f;
     weather.feelsLike = 0.0f;
-    weather.tempMin = 0.0f;
-    weather.tempMax = 0.0f;
     weather.observationTime = 0;
     weather.humidity = 0;
     weather.pressure = 0;
@@ -73,8 +71,6 @@ void appStateUpdate(uint32_t nowMs) {
     weather.weatherId = data->weatherId;
     weather.temperature = data->temp;
     weather.feelsLike = data->feelsLike;
-    weather.tempMin = data->tempMin;
-    weather.tempMax = data->tempMax;
     weather.observationTime = data->observationTime;
     weather.humidity = data->humidity;
     weather.pressure = data->pressure;

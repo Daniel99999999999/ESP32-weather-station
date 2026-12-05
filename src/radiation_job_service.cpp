@@ -3,12 +3,9 @@
 #include <string.h>
 
 #include "app_config.h"
+#include "city_runtime.h"
 #include "radiation_service.h"
 #include "util.h"
-
-// Tekstowe snapshoty źródeł są współdzielone z radiation_service.
-String g_radDoseDisplay[CITY_COUNT] = {"n/a", "n/a", "n/a"};
-String g_radDateEnd[CITY_COUNT] = {"", "", ""};
 
 static RadiationJobData s_data = {};
 static DataFetchState s_state = FETCH_NONE;
@@ -33,20 +30,21 @@ static void copyText(char *dest, size_t destSize, const String &src) {
 
 // Liczy wiek snapshotu radiation na podstawie timestampu wybranego źródła.
 static uint32_t parseAgeSeconds() {
+  const CityRuntime *runtime = cityRuntime(s_cityIndex);
+  if (runtime == nullptr) return 0;
   time_t now = time(nullptr);
   time_t ts = 0;
 
-  if (s_cityIndex < CITY_COUNT &&
-      getRadiationSourceType() == RAD_SOURCE_PRIMARY &&
-      g_radDateEnd[s_cityIndex].length() > 0) {
+  if (getRadiationSourceType() == RAD_SOURCE_PRIMARY &&
+      runtime->radiationDateEnd.length() > 0) {
     int Y, M, D, h, m;
-    if (sscanf(g_radDateEnd[s_cityIndex].c_str(), "%d-%d-%d %d:%d", &Y, &M, &D, &h, &m) == 5) {
+    if (sscanf(runtime->radiationDateEnd.c_str(), "%d-%d-%d %d:%d", &Y, &M, &D, &h, &m) == 5) {
       char iso[24];
       snprintf(iso, sizeof(iso), "%04d-%02d-%02dT%02d:%02d:00", Y, M, D, h, m);
       ts = parseIso8601ToEpoch(String(iso));
     }
-  } else if (s_cityIndex < CITY_COUNT && g_radDateEnd[s_cityIndex].length() > 0) {
-    ts = parseIso8601ToEpoch(g_radDateEnd[s_cityIndex]);
+  } else if (runtime->radiationDateEnd.length() > 0) {
+    ts = parseIso8601ToEpoch(runtime->radiationDateEnd);
   }
 
   if (now <= 0 || ts <= 0 || now < ts) {
@@ -58,17 +56,16 @@ static uint32_t parseAgeSeconds() {
 // Zbiera z radiation_service gotowy snapshot do wykorzystania przez app_state/UI.
 static bool snapshotRadiation(RadiationJobData &outData) {
   outData = {};
+  const CityRuntime *runtime = cityRuntime(s_cityIndex);
+  if (runtime == nullptr) return false;
   outData.status = getRadiationStatus();
   outData.sourceType = getRadiationSourceType();
   outData.trend = getRadiationTrend();
   outData.color = getRadiationColor();
 
-  if (outData.sourceType == RAD_SOURCE_PRIMARY) {
-    copyText(outData.display, sizeof(outData.display), g_radDoseDisplay[s_cityIndex]);
-    copyText(outData.dateEnd, sizeof(outData.dateEnd), g_radDateEnd[s_cityIndex]);
-  } else if (outData.sourceType == RAD_SOURCE_BACKUP) {
-    copyText(outData.display, sizeof(outData.display), g_radDoseDisplay[s_cityIndex]);
-    copyText(outData.dateEnd, sizeof(outData.dateEnd), g_radDateEnd[s_cityIndex]);
+  if (outData.sourceType != RAD_SOURCE_NONE) {
+    copyText(outData.display, sizeof(outData.display), runtime->radiationDisplay);
+    copyText(outData.dateEnd, sizeof(outData.dateEnd), runtime->radiationDateEnd);
   } else {
     copyText(outData.display, sizeof(outData.display), "n/a");
   }
@@ -87,7 +84,7 @@ void radiationJobServiceInit(void) {
 
 // Zmiana miasta czyści snapshot i opóźnia następny odczyt, żeby nie dusić UI.
 void radiationJobServiceSetCity(uint8_t cityIndex) {
-  if (cityIndex == s_cityIndex) {
+  if (cityRuntime(cityIndex) == nullptr || cityIndex == s_cityIndex) {
     return;
   }
 
@@ -101,7 +98,8 @@ void radiationJobServiceSetCity(uint8_t cityIndex) {
 
 // Ręczne uruchomienie jest używane np. przez ekran debug do testowania źródeł.
 bool radiationJobServiceRunManual(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT || WiFi.status() != WL_CONNECTED) {
+  if (cityRuntime(cityIndex) == nullptr) return false;
+  if (WiFi.status() != WL_CONNECTED) {
     s_state = FETCH_ERROR;
     return false;
   }
@@ -183,15 +181,11 @@ const RadiationJobData* radiationJobServiceGetData(void) {
 }
 
 const char* radiationJobServiceGetDisplayForCity(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT) {
-    return "n/a";
-  }
-  return g_radDoseDisplay[cityIndex].c_str();
+  const CityRuntime *runtime = cityRuntime(cityIndex);
+  return runtime ? runtime->radiationDisplay.c_str() : "n/a";
 }
 
 const char* radiationJobServiceGetDateEndForCity(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT) {
-    return "";
-  }
-  return g_radDateEnd[cityIndex].c_str();
+  const CityRuntime *runtime = cityRuntime(cityIndex);
+  return runtime ? runtime->radiationDateEnd.c_str() : "";
 }

@@ -2,39 +2,24 @@
 
 #include <HTTPClient.h>
 #include <WiFi.h>
+#include <utility>
 #include <JsonListener.h>
 #include <JsonStreamingParser.h>
 
 #include "app_config.h"
 #include "current_weather_service.h"
 #include "settings.h"
+#include "city_runtime.h"
 
-// Forecast jest przechowywany per miasto, tak aby ekran i wykres mogły
-// korzystać z ostatnich poprawnych danych bez czekania na świeży fetch po przełączeniu.
-static OpenWeatherMapForecastData s_forecasts[CITY_COUNT][NUMBER_OF_FORECASTS] = {};
-// Bufor pobierania nie może leżeć na stosie loopTask: 40 rekordów zawiera wiele
-// obiektów String, a razem z DNS/HTTP przekraczało to dostępny stos pętli ESP32.
-static OpenWeatherMapForecastData s_pendingForecasts[NUMBER_OF_FORECASTS] = {};
-static DataFetchState s_state[CITY_COUNT] = {};
 static uint8_t s_selectedCityIndex = 0;
 static uint8_t s_roundRobinCityIndex = 0;
-static uint8_t s_count[CITY_COUNT] = {};
-static bool s_hasData[CITY_COUNT] = {};
-static uint32_t s_lastSuccessMs[CITY_COUNT] = {};
-static uint32_t s_nextAttemptMs[CITY_COUNT] = {};
+static OpenWeatherMapForecastData s_pendingForecasts[NUMBER_OF_FORECASTS] = {};  // Scratch buffer kept off loopTask's stack.
 
 // Harmonogram odświeżania forecastu.
 static const uint32_t FORECAST_REFRESH_MS = REFRESH_WEATHER_MIN * 60UL * 1000UL;
 static const uint32_t FORECAST_RETRY_MS = 60UL * 1000UL;
 static const uint32_t FORECAST_STALE_MS = FORECAST_REFRESH_MS * 2UL;
 static const uint32_t FORECAST_HTTP_TIMEOUT_MS = 6000UL;
-
-static void clearForecastData(uint8_t cityIndex) {
-  for (uint8_t i = 0; i < NUMBER_OF_FORECASTS; i++) {
-    s_forecasts[cityIndex][i] = {};
-  }
-  s_count[cityIndex] = 0;
-}
 
 class ForecastPayloadParser : public JsonListener {
  public:
@@ -155,7 +140,7 @@ class ForecastPayloadParser : public JsonListener {
 
 // Pobiera pełny payload forecastu i filtruje go do rekordów używanych przez UI.
 static bool fetchForecast(OpenWeatherMapForecastData *outData, uint8_t &outCount, uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT) {
+  if (cityRuntime(cityIndex) == nullptr) {
     return false;
   }
 
@@ -184,10 +169,6 @@ static bool fetchForecast(OpenWeatherMapForecastData *outData, uint8_t &outCount
   const String payload = http.getString();
   http.end();
 
-  for (uint8_t i = 0; i < NUMBER_OF_FORECASTS; i++) {
-    outData[i] = {};
-  }
-
   JsonStreamingParser parser;
   ForecastPayloadParser listener(outData, NUMBER_OF_FORECASTS);
   listener.setAllowedHours(forecastHoursUtc, sizeof(forecastHoursUtc) / sizeof(forecastHoursUtc[0]));
@@ -198,36 +179,35 @@ static bool fetchForecast(OpenWeatherMapForecastData *outData, uint8_t &outCount
   }
 
   outCount = listener.getCount();
-  return outCount > 0;
+  if (outCount == 0) {
+    log_e("Forecast parse error for city index %u: no records (%u bytes)", cityIndex, payload.length());
+    return false;
+  }
+  return true;
 }
 
 void forecastServiceInit(void) {
   s_selectedCityIndex = 0;
   s_roundRobinCityIndex = 0;
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
-    clearForecastData(city);
-    s_state[city] = FETCH_NONE;
-    s_hasData[city] = false;
-    s_lastSuccessMs[city] = 0;
-    s_nextAttemptMs[city] = 0;
-  }
 }
 
 // Getter bez sufiksu ForCity() ma odwoływać się do tego miasta.
 void forecastServiceSetCity(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT) {
+  if (cityRuntime(cityIndex) == nullptr) {
     return;
   }
   s_selectedCityIndex = cityIndex;
 }
 
-// Serwis odświeża miasta round-robin, dzięki czemu oba cache forecastu żyją w tle.
+// Round-robin po włączonych miastach.
 void forecastServiceUpdate(uint32_t nowMs) {
-  for (uint8_t city = 0; city < CITY_COUNT; city++) {
-    if (s_hasData[city] &&
-        (nowMs - s_lastSuccessMs[city]) > FORECAST_STALE_MS &&
-        s_state[city] == FETCH_OK) {
-      s_state[city] = FETCH_STALE;
+  const uint8_t cityCount = activeCityCount();
+  for (uint8_t city = 0; city < cityCount; city++) {
+    auto &cache = cityRuntime(city)->forecast;
+    if (cache.hasData &&
+        (nowMs - cache.lastSuccessMs) > FORECAST_STALE_MS &&
+        cache.state == FETCH_OK) {
+      cache.state = FETCH_STALE;
     }
   }
 
@@ -236,14 +216,15 @@ void forecastServiceUpdate(uint32_t nowMs) {
   }
 
   int8_t cityToUpdate = -1;
-  for (uint8_t step = 0; step < CITY_COUNT; step++) {
-    const uint8_t city = (uint8_t)((s_roundRobinCityIndex + step) % CITY_COUNT);
-    if (nowMs < s_nextAttemptMs[city]) {
+  for (uint8_t step = 0; step < cityCount; step++) {
+    const uint8_t city = (uint8_t)((s_roundRobinCityIndex + step) % cityCount);
+    const auto &cache = cityRuntime(city)->forecast;
+    if (nowMs < cache.nextAttemptMs) {
       continue;
     }
     const bool refreshDue =
-      !s_hasData[city] || (nowMs - s_lastSuccessMs[city]) >= FORECAST_REFRESH_MS;
-    if (!refreshDue && s_state[city] != FETCH_ERROR) {
+      !cache.hasData || (nowMs - cache.lastSuccessMs) >= FORECAST_REFRESH_MS;
+    if (!refreshDue && cache.state != FETCH_ERROR) {
       continue;
     }
     cityToUpdate = (int8_t)city;
@@ -254,27 +235,33 @@ void forecastServiceUpdate(uint32_t nowMs) {
   }
 
   const uint8_t city = (uint8_t)cityToUpdate;
-  s_roundRobinCityIndex = (uint8_t)((city + 1U) % CITY_COUNT);
-  s_state[city] = FETCH_RUNNING;
+  s_roundRobinCityIndex = (uint8_t)((city + 1U) % cityCount);
+  auto &cache = cityRuntime(city)->forecast;
+  cache.state = FETCH_RUNNING;
 
   uint8_t nextCount = 0;
-  if (fetchForecast(s_pendingForecasts, nextCount, city)) {
-    for (uint8_t i = 0; i < NUMBER_OF_FORECASTS; i++) {
-      s_forecasts[city][i] = s_pendingForecasts[i];
+  const bool fetched = fetchForecast(s_pendingForecasts, nextCount, city);
+  const uint32_t finishedMs = millis();
+  for (uint8_t i = 0; i < NUMBER_OF_FORECASTS; i++) {
+    if (fetched) {
+      cache.data.records[i] = std::move(s_pendingForecasts[i]);
     }
-    s_count[city] = nextCount;
-    s_hasData[city] = true;
-    s_lastSuccessMs[city] = nowMs;
-    s_state[city] = FETCH_OK;
-    s_nextAttemptMs[city] = nowMs + FORECAST_REFRESH_MS;
+    s_pendingForecasts[i] = {};
+  }
+  if (fetched) {
+    cache.data.count = nextCount;
+    cache.hasData = true;
+    cache.lastSuccessMs = finishedMs;
+    cache.state = FETCH_OK;
+    cache.nextAttemptMs = finishedMs + FORECAST_REFRESH_MS;
     FW_LOG_I("Forecast updated for %s count=%u",
              currentWeatherServiceGetCityNameForCity(city),
-             s_count[city]);
+             cache.data.count);
     return;
   }
 
-  s_state[city] = s_hasData[city] ? FETCH_STALE : FETCH_ERROR;
-  s_nextAttemptMs[city] = nowMs + FORECAST_RETRY_MS;
+  cache.state = cache.hasData ? FETCH_STALE : FETCH_ERROR;
+  cache.nextAttemptMs = finishedMs + FORECAST_RETRY_MS;
 }
 
 DataFetchState forecastServiceGetState(void) {
@@ -282,10 +269,10 @@ DataFetchState forecastServiceGetState(void) {
 }
 
 DataFetchState forecastServiceGetStateForCity(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT) {
+  if (cityRuntime(cityIndex) == nullptr) {
     return FETCH_NONE;
   }
-  return s_state[cityIndex];
+  return cityRuntime(cityIndex)->forecast.state;
 }
 
 const char* forecastServiceGetStateLabel(void) {
@@ -304,10 +291,10 @@ const OpenWeatherMapForecastData* forecastServiceGetData(void) {
 }
 
 const OpenWeatherMapForecastData* forecastServiceGetDataForCity(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT || !s_hasData[cityIndex]) {
+  if (cityRuntime(cityIndex) == nullptr || !cityRuntime(cityIndex)->forecast.hasData) {
     return nullptr;
   }
-  return s_forecasts[cityIndex];
+  return cityRuntime(cityIndex)->forecast.data.records;
 }
 
 uint8_t forecastServiceGetCount(void) {
@@ -315,10 +302,10 @@ uint8_t forecastServiceGetCount(void) {
 }
 
 uint8_t forecastServiceGetCountForCity(uint8_t cityIndex) {
-  if (cityIndex >= CITY_COUNT) {
+  if (cityRuntime(cityIndex) == nullptr) {
     return 0;
   }
-  return s_count[cityIndex];
+  return cityRuntime(cityIndex)->forecast.data.count;
 }
 
 uint8_t forecastServiceGetCityIndex(void) {
@@ -334,7 +321,7 @@ bool forecastServiceHasData(void) {
 }
 
 bool forecastServiceHasDataForCity(uint8_t cityIndex) {
-  return cityIndex < CITY_COUNT && s_hasData[cityIndex];
+  return cityRuntime(cityIndex) != nullptr && cityRuntime(cityIndex)->forecast.hasData;
 }
 
 uint32_t forecastServiceGetAgeSeconds(uint32_t nowMs) {
@@ -342,8 +329,8 @@ uint32_t forecastServiceGetAgeSeconds(uint32_t nowMs) {
 }
 
 uint32_t forecastServiceGetAgeSecondsForCity(uint8_t cityIndex, uint32_t nowMs) {
-  if (cityIndex >= CITY_COUNT || !s_hasData[cityIndex] || s_lastSuccessMs[cityIndex] == 0) {
+  if (cityRuntime(cityIndex) == nullptr || !cityRuntime(cityIndex)->forecast.hasData || cityRuntime(cityIndex)->forecast.lastSuccessMs == 0) {
     return 0;
   }
-  return (nowMs - s_lastSuccessMs[cityIndex]) / 1000UL;
+  return (nowMs - cityRuntime(cityIndex)->forecast.lastSuccessMs) / 1000UL;
 }
