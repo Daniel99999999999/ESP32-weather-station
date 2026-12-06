@@ -16,6 +16,8 @@ Stacja pogodowa dla ESP32 z ekranem dotykowym 320x480 opartym na kontrolerze ST7
 
 Na ekranie pogody minimum i maksimum pochodzą z tego samego bufora próbek co wykres, a nie z pól `temp_min` i `temp_max` OpenWeatherMap. Nie są to dobowe ekstrema z serwisu pogodowego.
 
+Ich kolory można zmieniać osobno w **Menu → Kolory → Kolory min/max**. Jasny błękit i jasna czerwień to kolory domyślne; wybrana para zostaje po restarcie.
+
 W **Menu → Widok** można wyłączyć **Tarnowskie Góry**. Stacja zapamięta ustawienie po restarcie i przestanie pobierać dane dla miasta. Wyłączenie usuwa dane miasta z RAM, więc po ponownym włączeniu historia zbiera się od nowa.
 
 ## Wymagania

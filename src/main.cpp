@@ -13,6 +13,7 @@
 #include "app_types.h"
 #include "app_state.h"
 #include "city_runtime.h"
+#include "temperature_colors.h"
 
 #include "ambient.h"
 #include "ambient_service.h"
@@ -70,6 +71,7 @@ const uint16_t COLOR_DEBUG = TFT_ORANGE;
 const uint16_t COLOR_MENU = 0xd7e0;
 constexpr uint8_t DEBUG_LINE_COUNT = 16;
 uint16_t g_cityUiColors[CITY_COUNT] = {COLOR_KIELCE, COLOR_RAUEN, COLOR_TARNOWITZ};
+TemperatureColors g_temperatureColors = DEFAULT_TEMPERATURE_COLORS;
 
 uint16_t getCityUiColor(uint8_t cityIndex) {
   return (cityIndex < CITY_COUNT) ? g_cityUiColors[cityIndex] : TFT_WHITE;
@@ -86,7 +88,8 @@ enum MenuScreen : uint8_t {
   MENU_BRIGHTNESS,
   MENU_COLORS,
   MENU_RGB,
-  MENU_TOUCH
+  MENU_TOUCH,
+  MENU_TEMP_COLORS
 };
 
 enum LcdBrightnessMode : uint8_t {
@@ -160,15 +163,18 @@ const RectangleDef MENU_BRIGHT_NIGHT_BOX = {26, 196, 22, 22};
 const RectangleDef MENU_COLORS_CITY0_BOX = {22, 82, 22, 22};
 const RectangleDef MENU_COLORS_CITY1_BOX = {160, 82, 22, 22};
 const RectangleDef MENU_COLORS_CITY2_BOX = {22, 120, 22, 22};
-const RectangleDef MENU_COLORS_DEFAULTS_BUTTON = {56, 418, 208, 28};
+const RectangleDef MENU_COLORS_DEFAULTS_BUTTON = {18, 418, 138, 28};
+const RectangleDef MENU_COLORS_TEMP_BUTTON = {164, 418, 138, 28};
+const RectangleDef MENU_TEMP_MIN_BUTTON = {18, 65, 138, 32};
+const RectangleDef MENU_TEMP_MAX_BUTTON = {164, 65, 138, 32};
+const RectangleDef MENU_TEMP_DEFAULTS_BUTTON = {56, 418, 208, 28};
 const RectangleDef MENU_WIFI_PROFILE0 = {18, 262, 284, 30};
 const RectangleDef MENU_WIFI_PROFILE1 = {18, 298, 284, 30};
 const RectangleDef MENU_WIFI_HOME_NETWORKS_BUTTON = {18, 278, 88, 30};
 const RectangleDef MENU_WIFI_HOME_PASSWORD_BUTTON = {116, 278, 88, 30};
 const RectangleDef MENU_WIFI_HOME_IP_BUTTON = {214, 278, 88, 30};
-const RectangleDef MENU_WIFI_HOME_SAVE_BUTTON = {18, 326, 137, 34};
-const RectangleDef MENU_WIFI_HOME_CANCEL_BUTTON = {165, 326, 137, 34};
-const RectangleDef MENU_WIFI_MODE_TOGGLE = {108, 132, 126, 26};
+const RectangleDef MENU_WIFI_HOME_SAVE_BUTTON = {18, 354, 137, 34};
+const RectangleDef MENU_WIFI_HOME_CANCEL_BUTTON = {165, 354, 137, 34};
 const RectangleDef MENU_WIFI_NETWORK_RESCAN_BUTTON = {214, 10, 94, 26};
 const RectangleDef MENU_WIFI_PASSWORD_SHOW_BUTTON = {18, 118, 88, 26};
 const RectangleDef MENU_WIFI_PASSWORD_CLEAR_BUTTON = {116, 118, 88, 26};
@@ -226,7 +232,9 @@ MenuDraftState g_menuDraft = {};
 
 char g_lastStatsRenderKey[512] = "";
 char g_lastMenuRenderKey[64] = "";
-char g_lastMenuWifiKey[128] = "";
+char g_lastMenuWifiKey[144] = "";
+char g_lastMenuWifiLiveKey[128] = "";
+uint32_t g_lastMenuWifiLivePollMs = 0;
 char g_lastMenuViewKey[64] = "";
 const char *g_optionalCityStatus = "";
 char g_lastMenuColorsKey[64] = "";
@@ -255,6 +263,8 @@ char g_menuWifiStatusText[48] = "";
 bool g_menuWifiApplyFailed = false;
 uint8_t g_menuColorsSelectedCity = 0;
 char g_menuColorsStatusText[32] = "";
+bool g_menuEditMaximum = false;
+bool g_tempColorsSaveFailed = false;
 uint32_t g_menuDirtyFlags = 0xFFFFFFFFUL;
 uint32_t g_menuWifiDirtyFlags = 0xFFFFFFFFUL;
 
@@ -273,7 +283,9 @@ enum MenuDirtyFlag : uint32_t {
   MENU_DIRTY_RGB_STATIC   = 1UL << 11,
   MENU_DIRTY_RGB_DYNAMIC  = 1UL << 12,
   MENU_DIRTY_TOUCH_STATIC = 1UL << 13,
-  MENU_DIRTY_TOUCH_DYNAMIC= 1UL << 14
+  MENU_DIRTY_TOUCH_DYNAMIC= 1UL << 14,
+  MENU_DIRTY_TEMP_COLORS_STATIC = 1UL << 15,
+  MENU_DIRTY_TEMP_COLORS_DYNAMIC = 1UL << 16
 };
 
 enum MenuWifiDirtyFlag : uint32_t {
@@ -536,6 +548,7 @@ void initRuntimeState() {
   g_menuWifiScanAttempt = 0;
   g_menuWifiStatusText[0] = '\0';
   g_optionalCityStatus = setOptionalCityEnabled(loadOptionalCitySetting()) ? "" : "Za mało pamięci";
+  g_temperatureColors = loadTemperatureColors();
   aqiServiceInit();
   currentWeatherServiceInit();
   forecastServiceInit();
@@ -577,7 +590,6 @@ void startConnectivityServices() {
     g_currentPage = PAGE_MENU;
     g_menuScreen = MENU_WIFI;
     g_menuWifiScreen = MENU_WIFI_HOME;
-    setMenuWifiStatus(u8"Brak połączenia WiFi.");
     invalidateMenuFull();
   }
 
@@ -653,6 +665,17 @@ void drawMiniTempArrow(int16_t x, int16_t y, bool up, uint16_t color) {
     tft.fillTriangle(x, y + 5, x + 6, y + 5, x + 3, y + 9, color);
     tft.drawLine(shaftX, y, shaftX, y + 5, color);
   }
+}
+
+static void drawTemperatureRange(const char *minimum, const char *maximum, int16_t x, int16_t y) {
+  const int16_t minTextX = x + 10;
+  const int16_t separatorX = minTextX + measureTextWithSmoothFont(FONT_VLW_UI_18, minimum);
+  const int16_t maxArrowX = separatorX + measureTextWithSmoothFont(FONT_VLW_UI_18, " / ");
+  drawMiniTempArrow(x, y + 2, false, g_temperatureColors.minimum);
+  drawTextWithSmoothFont(FONT_VLW_UI_18, minimum, minTextX, y, TL_DATUM, g_temperatureColors.minimum);
+  drawTextWithSmoothFont(FONT_VLW_UI_18, " / ", separatorX, y, TL_DATUM, TFT_WHITE);
+  drawMiniTempArrow(maxArrowX, y + 2, true, g_temperatureColors.maximum);
+  drawTextWithSmoothFont(FONT_VLW_UI_18, maximum, maxArrowX + 10, y, TL_DATUM, g_temperatureColors.maximum);
 }
 
 int16_t getSmoothTextWidth(const String &text) {
@@ -1117,14 +1140,16 @@ void updateRescueWeather(bool force) {
 
   snprintf(tempKey,
            sizeof(tempKey),
-           "%u|%s|%u|%.1f|%.1f|%.1f|%.1f",
+           "%u|%s|%u|%.1f|%.1f|%.1f|%.1f|%u|%u",
            (unsigned)weather.hasData,
            weather.icon,
            (unsigned)weather.weatherId,
            weather.temperature,
            weather.feelsLike,
            history.minTemp,
-           history.maxTemp);
+           history.maxTemp,
+           (unsigned)g_temperatureColors.minimum,
+           (unsigned)g_temperatureColors.maximum);
 
   if (force || strcmp(tempKey, g_mainTempRenderKey) != 0) {
     tft.fillRect(96, 119, tft.width() - 96, 63, TFT_BLACK);
@@ -1141,24 +1166,12 @@ void updateRescueWeather(bool force) {
       const int16_t tempWidth = measureTextWithSmoothFont(FONT_VLW_TEMP_48, String(tempBuf));
       const int16_t tempX = centerWidth - 26 - (tempWidth / 2);
       const int16_t feelsX = centerWidth + 62;
-      const int16_t minWidth = measureTextWithSmoothFont(FONT_VLW_UI_18, minBuf);
-      const int16_t slashWidth = measureTextWithSmoothFont(FONT_VLW_UI_18, " / ");
       const int16_t twoCharOffset = measureTextWithSmoothFont(FONT_VLW_UI_18, "00");
-      const int16_t arrowWidth = 10;
       const int16_t minMaxX = feelsX - 4 - twoCharOffset;
-      const int16_t minArrowY = 166;
-      const int16_t minTextX = minMaxX + arrowWidth;
-      const int16_t slashX = minTextX + minWidth;
-      const int16_t maxArrowX = slashX + slashWidth;
-      const int16_t maxTextX = maxArrowX + arrowWidth;
       drawTextWithSmoothFont(FONT_VLW_TEMP_48, String(tempBuf), tempX, 120, TL_DATUM, TFT_WHITE);
       drawTextWithSmoothFont(FONT_VLW_UI_14, String(u8"Odczuwalna"), feelsX, 122, TL_DATUM, TFT_WHITE);
       drawTextWithSmoothFont(FONT_VLW_UI_18, String(feelsBuf), feelsX, 138, TL_DATUM, TFT_WHITE);
-      drawMiniTempArrow(minMaxX, minArrowY, false, TFT_BLUE);
-      drawTextWithSmoothFont(FONT_VLW_UI_18, minBuf, minTextX, 164, TL_DATUM, TFT_BLUE);
-      drawTextWithSmoothFont(FONT_VLW_UI_18, " / ", slashX, 164, TL_DATUM, TFT_WHITE);
-      drawMiniTempArrow(maxArrowX, minArrowY, true, TFT_RED);
-      drawTextWithSmoothFont(FONT_VLW_UI_18, maxBuf, maxTextX, 164, TL_DATUM, TFT_RED);
+      drawTemperatureRange(minBuf, maxBuf, minMaxX, 164);
     } else {
       drawTextWithSmoothFont(FONT_VLW_TEMP_48, String("--.-°"), centerWidth - 20, 120, TC_DATUM, TFT_WHITE);
     }
@@ -1526,7 +1539,8 @@ void formatIpAddressToText(const IPAddress &ip, char *out, size_t outSize) {
 
 bool parseIpAddressFromText(const char *text, IPAddress &out) {
   int a = 0, b = 0, c = 0, d = 0;
-  if (sscanf(text, "%d.%d.%d.%d", &a, &b, &c, &d) != 4) {
+  char extra;
+  if (sscanf(text, "%d.%d.%d.%d%c", &a, &b, &c, &d, &extra) != 4) {
     return false;
   }
   if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) {
@@ -1618,35 +1632,47 @@ void loadMenuDraftFromRuntimeConfig() {
   formatIpAddressToText(g_menuDraft.dns, g_menuDraft.dnsText, sizeof(g_menuDraft.dnsText));
 }
 
-// Odtwarza tylko roboczą konfigurację Wi-Fi, bez zmiany pozostałych ustawień menu.
-void reloadMenuWifiDraftFromActiveConfig() {
-  if (isRuntimeWiFiConfigUsable()) {
-    loadMenuDraftFromRuntimeConfig();
-  } else {
-    const uint8_t profileIndex =
-      (g_wifiProfileIndex < WIFI_PROFILE_COUNT) ? g_wifiProfileIndex : 0;
-    loadMenuDraftFromProfile(profileIndex);
+// Formularz należy do wybranego SSID, nigdy do innego profilu ani jego dzierżawy DHCP.
+static void selectMenuWifiDraftNetwork(const char *ssid) {
+  if (ssid[0] != '\0') {
+    if (isRuntimeWiFiConfigUsable() && strcmp(ssid, g_runtimeWiFiConfig.ssid) == 0) {
+      loadMenuDraftFromRuntimeConfig();
+      return;
+    }
+    for (uint8_t profile = 0; profile < WIFI_PROFILE_COUNT; ++profile) {
+      if (strcmp(ssid, WIFI_PROFILES[profile].ssid) == 0) {
+        loadMenuDraftFromProfile(profile);
+        return;
+      }
+    }
   }
 
-  // Profil opisuje konfigurację żądaną, ale ekran główny Wi-Fi ma pokazywać
-  // konfigurację faktycznie używaną. Jest to szczególnie ważne po awaryjnym
-  // przejściu ze statycznego IP na DHCP w innej podsieci.
-  if (WiFi.status() == WL_CONNECTED) {
-    g_menuDraft.wifiUseDhcp = !g_wifiUsingStaticIp;
-    g_menuDraft.localIp = WiFi.localIP();
-    g_menuDraft.subnet = WiFi.subnetMask();
-    g_menuDraft.gateway = WiFi.gatewayIP();
-    g_menuDraft.dns = WiFi.dnsIP();
-    formatIpAddressToText(g_menuDraft.localIp, g_menuDraft.localIpText, sizeof(g_menuDraft.localIpText));
-    formatIpAddressToText(g_menuDraft.subnet, g_menuDraft.subnetText, sizeof(g_menuDraft.subnetText));
-    formatIpAddressToText(g_menuDraft.gateway, g_menuDraft.gatewayText, sizeof(g_menuDraft.gatewayText));
-    formatIpAddressToText(g_menuDraft.dns, g_menuDraft.dnsText, sizeof(g_menuDraft.dnsText));
-  }
+  g_menuDraft.wifiProfileIndex = 0xFF;
+  snprintf(g_menuDraft.wifiSsid, sizeof(g_menuDraft.wifiSsid), "%s", ssid);
+  g_menuDraft.wifiUseDhcp = true;
+  g_menuDraft.password[0] = '\0';
+  g_menuDraft.localIp = g_menuDraft.subnet = g_menuDraft.gateway = g_menuDraft.dns = IPAddress();
+  g_menuDraft.localIpText[0] = g_menuDraft.subnetText[0] = g_menuDraft.gatewayText[0] = g_menuDraft.dnsText[0] = '\0';
+}
+
+void reloadMenuWifiDraftFromActiveConfig() {
+  const String connectedSsid = WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String();
+  selectMenuWifiDraftNetwork(connectedSsid.c_str());
 
   g_menuWifiShowPassword = false;
   g_menuWifiKeyboardUpper = false;
   g_menuWifiPasswordInput[0] = '\0';
   g_menuWifiPasswordEdited = false;
+}
+
+static const char *validateMenuWifiDraftAddresses() {
+  if (g_menuDraft.wifiUseDhcp) return nullptr;
+  if (!parseIpAddressFromText(g_menuDraft.localIpText, g_menuDraft.localIp) ||
+      g_menuDraft.localIp == IPAddress()) return u8"Błędny adres IP.";
+  if (!parseIpAddressFromText(g_menuDraft.subnetText, g_menuDraft.subnet)) return u8"Błędna maska.";
+  if (!parseIpAddressFromText(g_menuDraft.gatewayText, g_menuDraft.gateway)) return u8"Błędna brama.";
+  if (!parseIpAddressFromText(g_menuDraft.dnsText, g_menuDraft.dns)) return u8"Błędny DNS.";
+  return nullptr;
 }
 
 void storeMenuDraftToRuntimeConfig() {
@@ -1832,6 +1858,7 @@ void initMenuDraftState() {
 void clearMenuRenderCaches() {
   g_lastMenuRenderKey[0] = '\0';
   g_lastMenuWifiKey[0] = '\0';
+  g_lastMenuWifiLiveKey[0] = '\0';
   g_lastMenuViewKey[0] = '\0';
   g_lastMenuColorsKey[0] = '\0';
   g_lastMenuRgbKey[0] = '\0';
@@ -1851,6 +1878,7 @@ uint32_t getMenuStaticDirtyFlag(MenuScreen screen) {
     case MENU_VIEW: return MENU_DIRTY_VIEW_STATIC;
     case MENU_BRIGHTNESS: return MENU_DIRTY_BRIGHT_STATIC;
     case MENU_COLORS: return MENU_DIRTY_COLORS_STATIC;
+    case MENU_TEMP_COLORS: return MENU_DIRTY_TEMP_COLORS_STATIC;
     case MENU_RGB:  return MENU_DIRTY_RGB_STATIC;
     case MENU_TOUCH:return MENU_DIRTY_TOUCH_STATIC;
     default:        return 0;
@@ -1864,6 +1892,7 @@ uint32_t getMenuDynamicDirtyFlag(MenuScreen screen) {
     case MENU_VIEW: return MENU_DIRTY_VIEW_DYNAMIC;
     case MENU_BRIGHTNESS: return MENU_DIRTY_BRIGHT_DYNAMIC;
     case MENU_COLORS: return MENU_DIRTY_COLORS_DYNAMIC;
+    case MENU_TEMP_COLORS: return MENU_DIRTY_TEMP_COLORS_DYNAMIC;
     case MENU_RGB:  return MENU_DIRTY_RGB_DYNAMIC;
     case MENU_TOUCH:return MENU_DIRTY_TOUCH_DYNAMIC;
     default:        return 0;
@@ -1877,6 +1906,7 @@ void invalidateMenuFull() {
                      MENU_DIRTY_VIEW_STATIC | MENU_DIRTY_VIEW_DYNAMIC |
                      MENU_DIRTY_BRIGHT_STATIC | MENU_DIRTY_BRIGHT_DYNAMIC |
                      MENU_DIRTY_COLORS_STATIC | MENU_DIRTY_COLORS_DYNAMIC |
+                     MENU_DIRTY_TEMP_COLORS_STATIC | MENU_DIRTY_TEMP_COLORS_DYNAMIC |
                      MENU_DIRTY_RGB_STATIC | MENU_DIRTY_RGB_DYNAMIC |
                      MENU_DIRTY_TOUCH_STATIC | MENU_DIRTY_TOUCH_DYNAMIC;
 }
@@ -1944,23 +1974,52 @@ RectangleDef getMenuPaletteRect(uint8_t index) {
   return rect;
 }
 
-void drawMenuColorSwatch(uint8_t index, bool selected) {
-  const RectangleDef rect = getMenuPaletteRect(index);
-  const uint16_t color = getMenuPaletteColor(index);
-  bool occupiedByOtherCity = false;
-  for (uint8_t city = 0; city < activeCityCount(); city++) {
-    if (city != g_menuColorsSelectedCity && g_cityUiColors[city] == color) {
-      occupiedByOtherCity = true;
-      break;
-    }
-  }
+static void drawPaletteTile(const RectangleDef &rect, uint16_t color, bool selected, bool occupied) {
   tft.fillRoundRect(rect.x, rect.y, rect.width, rect.height, 6, color);
   tft.drawRoundRect(rect.x, rect.y, rect.width, rect.height, 6, selected ? TFT_WHITE : 0x39C7);
-  if (selected) {
-    tft.drawRoundRect(rect.x - 2, rect.y - 2, rect.width + 4, rect.height + 4, 8, TFT_WHITE);
-  } else if (occupiedByOtherCity) {
+  tft.drawRoundRect(rect.x - 2, rect.y - 2, rect.width + 4, rect.height + 4, 8, selected ? TFT_WHITE : TFT_BLACK);
+  if (!selected && occupied) {
     tft.drawLine(rect.x + 8, rect.y + 8, rect.x + rect.width - 9, rect.y + rect.height - 9, TFT_BLACK);
     tft.drawLine(rect.x + 8, rect.y + rect.height - 9, rect.x + rect.width - 9, rect.y + 8, TFT_BLACK);
+  }
+}
+
+void drawMenuColorSwatch(uint8_t index, bool selected) {
+  const uint16_t color = getMenuPaletteColor(index);
+  for (uint8_t city = 0; city < activeCityCount(); city++) {
+    if (city != g_menuColorsSelectedCity && g_cityUiColors[city] == color) {
+      drawPaletteTile(getMenuPaletteRect(index), color, selected, true);
+      return;
+    }
+  }
+  drawPaletteTile(getMenuPaletteRect(index), color, selected, false);
+}
+
+static void renderMenuTemperatureColors(bool force) {
+  static uint16_t previousSelectedColor = 0;
+  if (force) {
+    drawMenuHeader("Kolory min/max");
+    drawTextWithSmoothFont(FONT_VLW_UI_14, u8"Podgląd na tle ekranu pogody", centerWidth, 117, TC_DATUM, TFT_WHITE);
+    drawMenuButton(MENU_TEMP_DEFAULTS_BUTTON, "Przywróć domyślne", COLOR_MENU, false, false);
+  }
+
+  drawMenuButton(MENU_TEMP_MIN_BUTTON, "Minimum", g_temperatureColors.minimum, !g_menuEditMaximum, false);
+  drawMenuButton(MENU_TEMP_MAX_BUTTON, "Maksimum", g_temperatureColors.maximum, g_menuEditMaximum, false);
+  tft.fillRect(84, 139, 152, 25, TFT_BLACK);
+  drawTemperatureRange("-3.5°", "12.0°", 106, 142);
+
+  const uint16_t selectedColor = g_menuEditMaximum ? g_temperatureColors.maximum : g_temperatureColors.minimum;
+  for (uint8_t i = 0; i < TEMPERATURE_PALETTE_SIZE; ++i) {
+    const uint16_t color = TEMPERATURE_PALETTE[i];
+    if (force || (previousSelectedColor != selectedColor && (color == previousSelectedColor || color == selectedColor))) {
+      drawPaletteTile(getMenuPaletteRect(i), color, color == selectedColor, false);
+    }
+  }
+  previousSelectedColor = selectedColor;
+
+  tft.fillRect(18, 386, 284, 23, TFT_BLACK);
+  if (g_tempColorsSaveFailed) {
+    drawTextWithSmoothFont(FONT_VLW_UI_14, "Nie zapisano kolorów", centerWidth, 388, TC_DATUM, TFT_ORANGE);
   }
 }
 
@@ -1970,7 +2029,7 @@ void drawMenuWifiIpField(const RectangleDef &rect, const char *label, const char
   drawTextWithSmoothFont(FONT_VLW_UI_16, String(label), 24, rect.y + 2, TL_DATUM, TFT_DARKGREY);
   tft.fillRoundRect(rect.x, rect.y, rect.width, rect.height, 4, TFT_BLACK);
   tft.drawRoundRect(rect.x, rect.y, rect.width, rect.height, 4, border);
-  drawTextWithSmoothFont(FONT_VLW_UI_16, String(value), rect.x + 8, rect.y + 4, TL_DATUM, textColor);
+  drawTextWithSmoothFont(FONT_VLW_UI_16, enabled ? value : "Automatycznie", rect.x + 8, rect.y + 4, TL_DATUM, textColor);
   if (active && enabled) {
     const int16_t caretX = rect.x + 8 + measureTextWithSmoothFont(FONT_VLW_UI_16, String(value)) + 2;
     tft.drawFastVLine(min<int16_t>(caretX, rect.x + rect.width - 6), rect.y + 5, rect.height - 10, TFT_WHITE);
@@ -2154,8 +2213,8 @@ void drawMenuLockIcon(int16_t x, int16_t y, uint16_t color) {
 }
 
 void drawMenuIpLine(const char *label, const IPAddress &ip, int16_t y) {
-  char buf[32];
-  snprintf(buf, sizeof(buf), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+  char buf[16] = "--";
+  if (!(ip == IPAddress())) formatIpAddressToText(ip, buf, sizeof(buf));
   drawTextWithSmoothFont(FONT_VLW_UI_16, String(label), 24, y, TL_DATUM, TFT_DARKGREY);
   drawTextWithSmoothFont(FONT_VLW_UI_16, String(buf), 126, y, TL_DATUM, TFT_WHITE);
 }
@@ -2527,60 +2586,101 @@ const char* decodeMenuWifiNumpadCode(int16_t code) {
   }
 }
 
+static void drawMenuWifiSsid(const char *ssid, int16_t y) {
+  const int16_t x = 102;
+  const int16_t maxWidth = tft.width() - x - 12;
+  String label(ssid);
+  if (measureTextWithSmoothFont(FONT_VLW_UI_16, label) > maxWidth) {
+    do {
+      size_t end = label.length() - 1;
+      while (end > 0 && (static_cast<uint8_t>(label[end]) & 0xC0) == 0x80) --end;
+      label.remove(end);
+    } while (label.length() && measureTextWithSmoothFont(FONT_VLW_UI_16, label + "...") > maxWidth);
+    label += "...";
+  }
+  drawTextWithSmoothFont(FONT_VLW_UI_16, label, x, y, TL_DATUM, TFT_WHITE);
+}
+
+static void renderMenuWifiLiveConnection(bool force) {
+  const uint32_t nowMs = millis();
+  if (!force && nowMs - g_lastMenuWifiLivePollMs < 500U) return;
+  g_lastMenuWifiLivePollMs = nowMs;
+
+  bool connected = WiFi.status() == WL_CONNECTED;
+  String ssid;
+  IPAddress ip, subnet, gateway, dns;
+  if (connected) {
+    ssid = WiFi.SSID();
+    ip = WiFi.localIP();
+    subnet = WiFi.subnetMask();
+    gateway = WiFi.gatewayIP();
+    dns = WiFi.dnsIP();
+    if (WiFi.status() != WL_CONNECTED) {
+      connected = false;
+      ssid = "";
+      ip = subnet = gateway = dns = IPAddress();
+    }
+  }
+  const bool hasIp = !(ip == IPAddress());
+  if (!hasIp) subnet = gateway = dns = IPAddress();
+  const char *status = !connected ? u8"Brak połączenia"
+    : !hasIp ? u8"Połączono, brak adresu IP"
+    : g_wifiUsingStaticIp ? u8"Połączono (statyczne IP)"
+    : g_wifiFallbackDhcp ? u8"Połączono (DHCP awaryjne)"
+    : u8"Połączono (DHCP)";
+  char key[sizeof(g_lastMenuWifiLiveKey)];
+  snprintf(key, sizeof(key), "%s|%s|%08lx|%08lx|%08lx|%08lx",
+           status, ssid.c_str(), (unsigned long)(uint32_t)ip, (unsigned long)(uint32_t)subnet,
+           (unsigned long)(uint32_t)gateway, (unsigned long)(uint32_t)dns);
+  if (!force && strcmp(key, g_lastMenuWifiLiveKey) == 0) return;
+
+  tft.fillRect(16, 63, 292, 134, TFT_BLACK);
+  drawTextWithSmoothFont(FONT_VLW_UI_14, status, 18, 65, TL_DATUM,
+                         connected && hasIp ? TFT_GREEN : TFT_YELLOW);
+  drawTextWithSmoothFont(FONT_VLW_UI_16, "SSID", 24, 88, TL_DATUM, TFT_DARKGREY);
+  drawMenuWifiSsid(ssid.length() ? ssid.c_str() : "--", 88);
+  drawMenuIpLine("IP", ip, 111);
+  drawMenuIpLine("Maska", subnet, 133);
+  drawMenuIpLine("Brama", gateway, 155);
+  drawMenuIpLine("DNS", dns, 177);
+  strcpy(g_lastMenuWifiLiveKey, key);
+}
+
 void renderMenuWifiOverview(bool redrawStatic) {
   if (redrawStatic) {
     drawMenuHeader("WiFi");
-    drawTextWithSmoothFont(FONT_VLW_UI_14, String("Aktywna konfiguracja"), 18, 46, TL_DATUM, TFT_DARKGREY);
-    drawTextWithSmoothFont(FONT_VLW_UI_16, String("SSID"), 24, 86, TL_DATUM, TFT_DARKGREY);
-    drawTextWithSmoothFont(FONT_VLW_UI_16, String("Hasło"), 24, 112, TL_DATUM, TFT_DARKGREY);
-    drawTextWithSmoothFont(FONT_VLW_UI_16, String("Tryb"), 24, 138, TL_DATUM, TFT_DARKGREY);
+    drawTextWithSmoothFont(FONT_VLW_UI_14, u8"Bieżące połączenie Wi-Fi", 18, 44, TL_DATUM, TFT_WHITE);
+    tft.drawFastHLine(18, 202, tft.width() - 36, TFT_DARKGREY);
+    drawTextWithSmoothFont(FONT_VLW_UI_14, "Ustawienia do zapisania", 18, 214, TL_DATUM, TFT_WHITE);
+    drawTextWithSmoothFont(FONT_VLW_UI_16, "SSID", 24, 240, TL_DATUM, TFT_DARKGREY);
+    drawTextWithSmoothFont(FONT_VLW_UI_16, "Tryb", 24, 321, TL_DATUM, TFT_DARKGREY);
   }
+  renderMenuWifiLiveConnection(redrawStatic);
 
-  char wifiKey[128];
-  snprintf(wifiKey, sizeof(wifiKey), "%s|%s|%u|%u|%u.%u.%u.%u|%d",
-           g_menuDraft.wifiSsid,
-           g_menuWifiStatusText,
-           (unsigned)g_menuDraft.wifiUseDhcp,
-           (unsigned)g_wifiFallbackDhcp,
-           g_menuDraft.localIp[0], g_menuDraft.localIp[1], g_menuDraft.localIp[2], g_menuDraft.localIp[3],
-           (int)g_menuWifiPressedCode);
+  char wifiKey[sizeof(g_lastMenuWifiKey)];
+  snprintf(wifiKey, sizeof(wifiKey), "%s|%s|%u|%d", g_menuDraft.wifiSsid, g_menuWifiStatusText,
+           (unsigned)g_menuDraft.wifiUseDhcp, (int)g_menuWifiPressedCode);
   if (!redrawStatic && strcmp(wifiKey, g_lastMenuWifiKey) == 0) {
     return;
   }
 
-  tft.fillRect(16, 64, 292, 18, TFT_BLACK);
-  tft.fillRect(16, 274, 288, 36, TFT_BLACK);
+  const bool selected = g_menuDraft.wifiSsid[0] != '\0';
+  tft.fillRect(100, 238, 208, 22, TFT_BLACK);
+  drawMenuWifiSsid(selected ? g_menuDraft.wifiSsid : u8"Wybierz sieć", 240);
+  tft.fillRect(100, 319, 208, 22, TFT_BLACK);
+  drawTextWithSmoothFont(FONT_VLW_UI_16, !selected ? "--" : g_menuDraft.wifiUseDhcp ? "DHCP" : "Statyczne IP",
+                         102, 321, TL_DATUM, TFT_WHITE);
   drawMenuButton(MENU_WIFI_HOME_NETWORKS_BUTTON, "Sieci", COLOR_MENU, false, g_menuWifiPressedCode == 1);
-  drawMenuButton(MENU_WIFI_HOME_PASSWORD_BUTTON, "Hasło", COLOR_GRAPH, false, g_menuWifiPressedCode == 2);
-  drawMenuButton(MENU_WIFI_HOME_IP_BUTTON, "IP", COLOR_DEBUG, false, g_menuWifiPressedCode == 3);
-  drawMenuButton(MENU_WIFI_HOME_SAVE_BUTTON, "Zapisz", TFT_GREEN, false, g_menuWifiPressedCode == 6);
+  drawMenuButton(MENU_WIFI_HOME_PASSWORD_BUTTON, "Hasło", selected ? COLOR_GRAPH : TFT_DARKGREY, false, g_menuWifiPressedCode == 2);
+  drawMenuButton(MENU_WIFI_HOME_IP_BUTTON, "IP / DNS", selected ? COLOR_DEBUG : TFT_DARKGREY, false, g_menuWifiPressedCode == 3);
+  drawMenuButton(MENU_WIFI_HOME_SAVE_BUTTON, "Zapisz", selected ? TFT_GREEN : TFT_DARKGREY, false, g_menuWifiPressedCode == 6);
   drawMenuButton(MENU_WIFI_HOME_CANCEL_BUTTON, "Anuluj", TFT_RED, false, g_menuWifiPressedCode == 7);
-  tft.fillRect(100, 80, 208, 74, TFT_BLACK);
-  tft.fillRect(16, 166, 288, 102, TFT_BLACK);
-  drawTextWithSmoothFont(FONT_VLW_UI_14,
-                         String(g_menuWifiStatusText[0] != '\0' ? g_menuWifiStatusText : ""),
-                         18,
-                         66,
-                         TL_DATUM,
-                         g_menuWifiStatusText[0] != '\0' ? TFT_YELLOW : TFT_DARKGREY);
-  drawTextWithSmoothFont(FONT_VLW_UI_16, String(g_menuDraft.wifiSsid), 106, 86, TL_DATUM, TFT_WHITE);
-  char masked[32];
-  const size_t pwdLen = strlen(g_menuDraft.password);
-  const size_t maskedLen = min<size_t>(pwdLen, sizeof(masked) - 1);
-  memset(masked, '-', maskedLen);
-  masked[maskedLen] = '\0';
-  drawTextWithSmoothFont(FONT_VLW_UI_16, String(maskedLen > 0 ? masked : "(puste)"), 106, 112, TL_DATUM, TFT_WHITE);
-  const char *modeLabel = g_menuDraft.wifiUseDhcp
-    ? (g_wifiFallbackDhcp ? "DHCP awaryjne" : "DHCP")
-    : "Statyczne";
-  drawMenuButton(MENU_WIFI_MODE_TOGGLE, modeLabel, COLOR_KIELCE, true, g_menuWifiPressedCode == 4);
-  drawMenuIpLine("IP", g_menuDraft.localIp, 172);
-  drawMenuIpLine("Maska", g_menuDraft.subnet, 198);
-  drawMenuIpLine("Brama", g_menuDraft.gateway, 224);
-  drawMenuIpLine("DNS", g_menuDraft.dns, 250);
+  tft.fillRect(16, 400, 292, 22, TFT_BLACK);
+  if (g_menuWifiStatusText[0]) {
+    drawTextWithSmoothFont(FONT_VLW_UI_14, g_menuWifiStatusText, 18, 402, TL_DATUM, TFT_YELLOW);
+  }
 
-  strncpy(g_lastMenuWifiKey, wifiKey, sizeof(g_lastMenuWifiKey) - 1);
-  g_lastMenuWifiKey[sizeof(g_lastMenuWifiKey) - 1] = '\0';
+  strcpy(g_lastMenuWifiKey, wifiKey);
 }
 
 void renderMenuWifiNetworks(bool redrawStatic) {
@@ -2616,11 +2716,11 @@ void renderMenuWifiNetworks(bool redrawStatic) {
                          scanActive ? TFT_YELLOW : TFT_DARKGREY);
   for (uint8_t i = 0; i < g_menuWifiScanCount; i++) {
     RectangleDef row = {16, (uint16_t)(98 + i * 38), 288, 32};
-    const bool active = strcmp(g_menuDraft.wifiSsid, g_menuWifiScan[i].ssid) == 0;
+    const bool selected = strcmp(g_menuDraft.wifiSsid, g_menuWifiScan[i].ssid) == 0;
     const bool pressed = g_menuWifiPressedCode == (10 + i);
     const uint16_t fill = pressed ? 0x4228 : TFT_BLACK;
-    const uint16_t border = pressed ? TFT_WHITE : (active ? TFT_WHITE : 0x39C7);
-    const uint16_t text = pressed ? TFT_WHITE : (active ? TFT_WHITE : TFT_DARKGREY);
+    const uint16_t border = pressed || selected ? TFT_WHITE : 0x39C7;
+    const uint16_t text = pressed || selected ? TFT_WHITE : TFT_DARKGREY;
     tft.fillRoundRect(row.x, row.y, row.width, row.height, 5, fill);
     tft.drawRoundRect(row.x, row.y, row.width, row.height, 5, border);
     drawTextWithSmoothFont(FONT_VLW_UI_16, String(g_menuWifiScan[i].ssid), row.x + 10, row.y + 6, TL_DATUM, text);
@@ -2674,7 +2774,8 @@ void renderMenuWifiPassword(bool redrawStatic) {
 void renderMenuWifiIp(bool redrawStatic) {
   if (redrawStatic) {
     drawMenuHeader("IP / DNS");
-    drawTextWithSmoothFont(FONT_VLW_UI_14, String("Adresy sieci"), 18, 42, TL_DATUM, TFT_DARKGREY);
+    drawTextWithSmoothFont(FONT_VLW_UI_14, "SSID profilu", 18, 37, TL_DATUM, TFT_DARKGREY);
+    drawMenuWifiSsid(g_menuDraft.wifiSsid, 35);
     g_menuWifiDirtyFlags |= MENU_WIFI_DIRTY_IP_TOP | MENU_WIFI_DIRTY_IP_FIELDS | MENU_WIFI_DIRTY_IP_NUMPAD;
   }
   char key[144];
@@ -2725,11 +2826,11 @@ void renderMenuWifiIp(bool redrawStatic) {
 int16_t getMenuWifiPressedCodeAt(uint16_t x, uint16_t y) {
   if (g_menuWifiScreen == MENU_WIFI_HOME) {
     if (pointInRect(x, y, MENU_WIFI_HOME_NETWORKS_BUTTON)) return 1;
+    if (pointInRect(x, y, MENU_WIFI_HOME_CANCEL_BUTTON)) return 7;
+    if (!g_menuDraft.wifiSsid[0]) return 0;
     if (pointInRect(x, y, MENU_WIFI_HOME_PASSWORD_BUTTON)) return 2;
     if (pointInRect(x, y, MENU_WIFI_HOME_IP_BUTTON)) return 3;
-    if (pointInRect(x, y, MENU_WIFI_MODE_TOGGLE)) return 4;
     if (pointInRect(x, y, MENU_WIFI_HOME_SAVE_BUTTON)) return 6;
-    if (pointInRect(x, y, MENU_WIFI_HOME_CANCEL_BUTTON)) return 7;
     return 0;
   }
   if (g_menuWifiScreen == MENU_WIFI_NETWORKS) {
@@ -2804,10 +2905,20 @@ int16_t getMenuPressedTargetAt(uint16_t x, uint16_t y) {
     if (pointInRect(x, y, MENU_COLORS_CITY1_BOX)) return 41;
     if (cityRuntime(OPTIONAL_CITY_INDEX) && pointInRect(x, y, MENU_COLORS_CITY2_BOX)) return 42;
     if (pointInRect(x, y, MENU_COLORS_DEFAULTS_BUTTON)) return 43;
+    if (pointInRect(x, y, MENU_COLORS_TEMP_BUTTON)) return 44;
     for (uint8_t i = 0; i < getMenuPaletteColorCount(); i++) {
       if (pointInRect(x, y, getMenuPaletteRect(i))) return (int16_t)(50 + i);
     }
     return 0;
+  }
+
+  if (g_menuScreen == MENU_TEMP_COLORS) {
+    if (pointInRect(x, y, MENU_TEMP_MIN_BUTTON)) return 200;
+    if (pointInRect(x, y, MENU_TEMP_MAX_BUTTON)) return 201;
+    if (pointInRect(x, y, MENU_TEMP_DEFAULTS_BUTTON)) return 202;
+    for (uint8_t i = 0; i < TEMPERATURE_PALETTE_SIZE; ++i) {
+      if (pointInRect(x, y, getMenuPaletteRect(i))) return 210 + i;
+    }
   }
 
   return 0;
@@ -2852,8 +2963,14 @@ void handleMenuPressedTargetRelease(int16_t target) {
   if (target == 1) {
     if (g_menuScreen == MENU_HOME) {
       navigateToPage(PAGE_MAIN, -1);
+    } else if (g_menuScreen == MENU_TEMP_COLORS) {
+      g_menuScreen = MENU_COLORS;
+      resetTouchInteractionState();
+      invalidateMenuFull();
+      updateRescueMenu(false);
     } else if (g_menuScreen == MENU_WIFI && g_menuWifiScreen != MENU_WIFI_HOME) {
       g_menuWifiScreen = MENU_WIFI_HOME;
+      setMenuWifiStatus("");
       resetTouchInteractionState();
       invalidateMenuFull();
       updateRescueMenu(false);
@@ -2926,6 +3043,14 @@ void handleMenuPressedTargetRelease(int16_t target) {
   }
 
   if (g_menuScreen == MENU_COLORS) {
+    if (target == 44) {
+      g_menuScreen = MENU_TEMP_COLORS;
+      g_menuEditMaximum = false;
+      resetTouchInteractionState();
+      invalidateMenuFull();
+      updateRescueMenu(false);
+      return;
+    }
     if (target >= 40 && target < 40 + activeCityCount()) {
       g_menuColorsSelectedCity = (uint8_t)(target - 40);
       g_menuColorsStatusText[0] = '\0';
@@ -2983,6 +3108,26 @@ void handleMenuPressedTargetRelease(int16_t target) {
       return;
     }
   }
+
+  if (g_menuScreen == MENU_TEMP_COLORS) {
+    const TemperatureColors previous = g_temperatureColors;
+    if (target == 200 || target == 201) {
+      g_menuEditMaximum = (target == 201);
+    } else if (target == 202) {
+      g_temperatureColors = DEFAULT_TEMPERATURE_COLORS;
+    } else if (target >= 210 && target < 210 + TEMPERATURE_PALETTE_SIZE) {
+      uint16_t &color = g_menuEditMaximum ? g_temperatureColors.maximum : g_temperatureColors.minimum;
+      color = TEMPERATURE_PALETTE[target - 210];
+    } else {
+      return;
+    }
+    if (target >= 202 && (g_tempColorsSaveFailed || previous.minimum != g_temperatureColors.minimum ||
+                          previous.maximum != g_temperatureColors.maximum)) {
+      g_tempColorsSaveFailed = !saveTemperatureColors(g_temperatureColors);
+    }
+    invalidateMenuScreen(MENU_TEMP_COLORS, false, true);
+    updateRescueMenu(false);
+  }
 }
 
 void handleMenuWifiPressedRelease() {
@@ -3019,11 +3164,13 @@ void handleMenuWifiPressedRelease() {
       g_menuWifiDirtyFlags |= MENU_WIFI_DIRTY_IP_TOP | MENU_WIFI_DIRTY_IP_FIELDS | MENU_WIFI_DIRTY_IP_NUMPAD;
       invalidateMenuFull();
       updateRescueMenu(false);
-    } else if (code == 4) {
-      g_menuDraft.wifiUseDhcp = !g_menuDraft.wifiUseDhcp;
-      invalidateMenuScreen(MENU_WIFI, false, true);
-      updateRescueMenu(false);
     } else if (code == 6) {
+      if (const char *error = validateMenuWifiDraftAddresses()) {
+        setMenuWifiStatus(error);
+        invalidateMenuScreen(MENU_WIFI, false, true);
+        updateRescueMenu(false);
+        return;
+      }
       setMenuWifiStatus(u8"Łączenie...");
       invalidateMenuScreen(MENU_WIFI, false, true);
       updateRescueMenu(false);
@@ -3064,20 +3211,8 @@ void handleMenuWifiPressedRelease() {
     }
     if (code >= 10 && code < (10 + g_menuWifiScanCount)) {
       const uint8_t index = (uint8_t)(code - 10);
-      strncpy(g_menuDraft.wifiSsid, g_menuWifiScan[index].ssid, sizeof(g_menuDraft.wifiSsid) - 1);
-      g_menuDraft.wifiSsid[sizeof(g_menuDraft.wifiSsid) - 1] = '\0';
-      g_menuDraft.wifiProfileIndex = 0xFF;
-      bool matchedProfile = false;
-      for (uint8_t profileIndex = 0; profileIndex < WIFI_PROFILE_COUNT; profileIndex++) {
-        if (strcmp(WIFI_PROFILES[profileIndex].ssid, g_menuWifiScan[index].ssid) == 0) {
-          loadMenuDraftFromProfile(profileIndex);
-          matchedProfile = true;
-          break;
-        }
-      }
-      if (!matchedProfile) {
-        g_menuDraft.password[0] = '\0';
-        g_menuDraft.wifiUseDhcp = true;
+      if (strcmp(g_menuDraft.wifiSsid, g_menuWifiScan[index].ssid) != 0) {
+        selectMenuWifiDraftNetwork(g_menuWifiScan[index].ssid);
       }
       g_menuWifiShowPassword = false;
       g_menuWifiKeyboardUpper = false;
@@ -3170,31 +3305,11 @@ void handleMenuWifiPressedRelease() {
       return;
     }
     if (code == 101) {
-      if (!g_menuDraft.wifiUseDhcp) {
-        if (!parseIpAddressFromText(g_menuDraft.localIpText, g_menuDraft.localIp)) {
-          setMenuWifiStatus(u8"Błędny adres IP.");
-          invalidateMenuScreen(MENU_WIFI, false, true);
-          updateRescueMenu(false);
-          return;
-        }
-        if (!parseIpAddressFromText(g_menuDraft.subnetText, g_menuDraft.subnet)) {
-          setMenuWifiStatus(u8"Błędna maska.");
-          invalidateMenuScreen(MENU_WIFI, false, true);
-          updateRescueMenu(false);
-          return;
-        }
-        if (!parseIpAddressFromText(g_menuDraft.gatewayText, g_menuDraft.gateway)) {
-          setMenuWifiStatus(u8"Błędna brama.");
-          invalidateMenuScreen(MENU_WIFI, false, true);
-          updateRescueMenu(false);
-          return;
-        }
-        if (!parseIpAddressFromText(g_menuDraft.dnsText, g_menuDraft.dns)) {
-          setMenuWifiStatus(u8"Błędny DNS.");
-          invalidateMenuScreen(MENU_WIFI, false, true);
-          updateRescueMenu(false);
-          return;
-        }
+      if (const char *error = validateMenuWifiDraftAddresses()) {
+        setMenuWifiStatus(error);
+        invalidateMenuScreen(MENU_WIFI, false, true);
+        updateRescueMenu(false);
+        return;
       }
       setMenuWifiStatus("");
       g_menuWifiScreen = MENU_WIFI_HOME;
@@ -3820,6 +3935,9 @@ void updateRescueMenu(bool force) {
   const bool redrawDynamic = redrawStatic || ((g_menuDirtyFlags & dynamicFlag) != 0);
 
   if (!redrawStatic && !redrawDynamic) {
+    if (g_menuScreen == MENU_WIFI && g_menuWifiScreen == MENU_WIFI_HOME) {
+      renderMenuWifiLiveConnection(false);
+    }
     return;
   }
 
@@ -3968,7 +4086,8 @@ void updateRescueMenu(bool force) {
         drawMenuColorSwatch(i, selected);
       }
 
-      drawMenuButton(MENU_COLORS_DEFAULTS_BUTTON, "Domyślne kolory", TFT_RED, false, false);
+      drawMenuButton(MENU_COLORS_DEFAULTS_BUTTON, "Domyślne miast", TFT_RED, false, false);
+      drawMenuButton(MENU_COLORS_TEMP_BUTTON, "Kolory min/max", COLOR_MENU, false, false);
 
       if (g_menuColorsStatusText[0] != '\0') {
         drawTextWithSmoothFont(FONT_VLW_UI_14, String(g_menuColorsStatusText), centerWidth, 396, TC_DATUM, TFT_ORANGE);
@@ -3978,6 +4097,11 @@ void updateRescueMenu(bool force) {
 
       strncpy(g_lastMenuColorsKey, colorsKey, sizeof(g_lastMenuColorsKey) - 1);
       g_lastMenuColorsKey[sizeof(g_lastMenuColorsKey) - 1] = '\0';
+      break;
+    }
+
+    case MENU_TEMP_COLORS: {
+      renderMenuTemperatureColors(redrawStatic);
       break;
     }
 
