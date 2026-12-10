@@ -38,7 +38,7 @@ static uint32_t parseAgeSeconds() {
   if (getRadiationSourceType() == RAD_SOURCE_PRIMARY &&
       runtime->radiationDateEnd.length() > 0) {
     int Y, M, D, h, m;
-    if (sscanf(runtime->radiationDateEnd.c_str(), "%d-%d-%d %d:%d", &Y, &M, &D, &h, &m) == 5) {
+    if (siscanf(runtime->radiationDateEnd.c_str(), "%d-%d-%d %d:%d", &Y, &M, &D, &h, &m) == 5) {
       char iso[24];
       snprintf(iso, sizeof(iso), "%04d-%02d-%02dT%02d:%02d:00", Y, M, D, h, m);
       ts = parseIso8601ToEpoch(String(iso));
@@ -106,6 +106,9 @@ bool radiationJobServiceRunManual(uint8_t cityIndex) {
 
   s_state = FETCH_RUNNING;
   s_cityIndex = cityIndex;
+#if defined(WEATHER_MAPS_CONFIG)
+  Serial.printf("[API] rad city=%u\n", unsigned(cityIndex));
+#endif
   updateRadiationForCityIndex(cityIndex);
 
   RadiationJobData nextData = {};

@@ -36,7 +36,7 @@ bool setOptionalCityEnabled(bool enabled) {
 }
 
 bool loadOptionalCitySetting() {
-  uint8_t enabled = 1;
+  uint8_t enabled = 0;
   nvs_handle_t handle;
   if (nvs_open(SETTINGS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
     nvs_get_u8(handle, CITY_ENABLED_KEY, &enabled);

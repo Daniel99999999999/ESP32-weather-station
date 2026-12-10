@@ -4,6 +4,7 @@
 
 #include "Arduino.h"
 #include <Wire.h>
+#include "touch_gesture.h"
 
 #define GT911_ADDR1 (uint8_t)0x5D
 #define GT911_ADDR2 (uint8_t)0x14
@@ -134,20 +135,6 @@
 #define GT911_POINT_5           (uint16_t)0X816F
 #define GT911_POINTS_REG        {GT911_POINT_1, GT911_POINT_2, GT911_POINT_3, GT911_POINT_4, GT911_POINT_5}
 
-class TP_Point {
-  public:
-    TP_Point(void);
-    TP_Point(uint8_t id, uint16_t x, uint16_t y, uint16_t size);
-
-    bool operator==(TP_Point);
-    bool operator!=(TP_Point);
-
-    uint8_t id;
-    uint16_t x;
-    uint16_t y;
-    uint8_t size;
-};
-
 class TAMC_GT911 {
   public:
     TAMC_GT911(uint8_t _sda, uint8_t _scl, uint8_t _int, uint8_t _rst, uint16_t _width, uint16_t _height);
@@ -157,23 +144,23 @@ class TAMC_GT911 {
     void setResolution(uint16_t _width, uint16_t _height);
     // void setOnRead(void (*isr)());
     uint8_t getGesture(void);
-    void read(void);
-    uint8_t isLargeDetect;
+    TouchSample read(void);
+    uint8_t isLargeDetect = 0;
     uint8_t touches = 0;
     bool isTouched = false;
     // uint8_t gesture = NO_GESTURE;
-    TP_Point points[5];
+    TouchPoint points[TOUCH_MAX_POINTS];
 
   private:
     void calculateChecksum();
     void reflashConfig();
     // static void ARDUINO_ISR_ATTR onInterrupt();
-    TP_Point readPoint(uint8_t *data);
+    TouchPoint readPoint(const uint8_t *data);
     // void (*onRead)();
-    void writeByteData(uint16_t reg, uint8_t val);
-    uint8_t readByteData(uint16_t reg);
-    void writeBlockData(uint16_t reg, uint8_t *val, uint8_t size);
-    void readBlockData(uint8_t *buf, uint16_t reg, uint8_t size);
+    bool writeByteData(uint16_t reg, uint8_t val);
+    bool readBlockData(uint8_t *buf, uint16_t reg, size_t size);
+    bool busReady = false;
+    bool configValid = false;
     uint8_t rotation = ROTATION_NORMAL;
     uint8_t addr;
     uint8_t pinSda;

@@ -7,6 +7,7 @@
 #include "app_config.h"
 #include "settings.h"
 #include "city_runtime.h"
+#include "hardware_diagnostics.h"
 
 static uint8_t s_selectedCityIndex = 0;
 static uint8_t s_roundRobinCityIndex = 0;
@@ -128,6 +129,7 @@ static bool extractJsonObjectField(const String &json, const char *fieldToken, S
 // Pobiera i parsuje bieżącą pogodę dla wskazanego miasta.
 // Zwraca true tylko wtedy, gdy udało się zbudować kompletny snapshot z ważnym timestampem.
 static bool fetchCurrentWeather(OpenWeatherMapCurrentData &outData, uint8_t cityIndex) {
+  const NetworkMemoryProbe memory("current-weather");
   if (cityRuntime(cityIndex) == nullptr) {
     return false;
   }
@@ -147,6 +149,9 @@ static bool fetchCurrentWeather(OpenWeatherMapCurrentData &outData, uint8_t city
   }
 
   http.setTimeout(CURRENT_WEATHER_HTTP_TIMEOUT_MS);
+#if defined(WEATHER_MAPS_CONFIG)
+  Serial.printf("[API] current city=%u\n", unsigned(cityIndex));
+#endif
   const int code = http.GET();
   if (code != HTTP_CODE_OK) {
     log_e("Current weather HTTP error for city index %u: %d", cityIndex, code);

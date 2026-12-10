@@ -10,6 +10,7 @@
 #include "current_weather_service.h"
 #include "settings.h"
 #include "city_runtime.h"
+#include "hardware_diagnostics.h"
 
 static uint8_t s_selectedCityIndex = 0;
 static uint8_t s_roundRobinCityIndex = 0;
@@ -140,6 +141,7 @@ class ForecastPayloadParser : public JsonListener {
 
 // Pobiera pełny payload forecastu i filtruje go do rekordów używanych przez UI.
 static bool fetchForecast(OpenWeatherMapForecastData *outData, uint8_t &outCount, uint8_t cityIndex) {
+  const NetworkMemoryProbe memory("forecast");
   if (cityRuntime(cityIndex) == nullptr) {
     return false;
   }
@@ -159,6 +161,9 @@ static bool fetchForecast(OpenWeatherMapForecastData *outData, uint8_t &outCount
   }
 
   http.setTimeout(FORECAST_HTTP_TIMEOUT_MS);
+#if defined(WEATHER_MAPS_CONFIG)
+  Serial.printf("[API] forecast city=%u\n", unsigned(cityIndex));
+#endif
   const int code = http.GET();
   if (code != HTTP_CODE_OK) {
     log_e("Forecast HTTP error for city index %u: %d", cityIndex, code);

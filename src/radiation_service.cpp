@@ -7,6 +7,7 @@
 
 #include "settings.h"
 #include "city_runtime.h"
+#include "hardware_diagnostics.h"
 #include "app_config.h"
 #include "ambient.h"
 #include "current_weather_service.h"
@@ -103,7 +104,7 @@ static String formatIsoUtcDate(time_t t) {
 // Parser pola PAA "YYYY-MM-DD HH:MM" traktowanego jako UTC.
 static time_t parsePaaDateEndToEpoch(const String &ts) {
   int Y, M, D, h, m;
-  if (sscanf(ts.c_str(), "%d-%d-%d %d:%d", &Y, &M, &D, &h, &m) != 5) {
+  if (siscanf(ts.c_str(), "%d-%d-%d %d:%d", &Y, &M, &D, &h, &m) != 5) {
     return 0;
   }
 
@@ -197,6 +198,7 @@ static bool parseLastJsonFloatField(const String &json, const char *token, float
 
 // Pobiera PAA dla stacji skonfigurowanej dla wskazanego miasta.
 static void updatePaaDose(uint8_t cityIndex) {
+  const NetworkMemoryProbe memory("radiation-paa");
   if (cityRuntime(cityIndex) == nullptr ||
       RADIATION_CITY_CONFIG[cityIndex].source != RAD_PAA ||
       RADIATION_CITY_CONFIG[cityIndex].stationSelector == nullptr) {
@@ -313,6 +315,7 @@ static void updatePaaDose(uint8_t cityIndex) {
 
 // Pobiera BfS dla stacji skonfigurowanej dla wskazanego miasta.
 static void updateBfsDose(uint8_t cityIndex) {
+  const NetworkMemoryProbe memory("radiation-bfs");
   if (cityRuntime(cityIndex) == nullptr ||
       RADIATION_CITY_CONFIG[cityIndex].source != RAD_BFS ||
       RADIATION_CITY_CONFIG[cityIndex].stationSelector == nullptr) {
@@ -612,7 +615,7 @@ const char* getRadiationLastError(void) {
 
 time_t parseIso8601ToEpoch(const String &ts) {
   int Y, M, D, h, m, s;
-  if (sscanf(ts.c_str(), "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &m, &s) != 6) {
+  if (siscanf(ts.c_str(), "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &m, &s) != 6) {
     return 0;
   }
 

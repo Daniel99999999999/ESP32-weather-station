@@ -15,7 +15,7 @@ const WiFiProfile WIFI_PROFILES[] = {
     IPAddress(192, 168, 1, 200),
     IPAddress(192, 168, 1, 1),
     IPAddress(255, 255, 255, 0),
-    IPAddress(193, 47, 158, 254)
+    IPAddress(192, 168, 1, 1)
   },
   {
     WIFI_PROFILE_2_SSID,

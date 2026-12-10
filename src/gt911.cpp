@@ -11,10 +11,17 @@ TAMC_GT911::TAMC_GT911(uint8_t _sda, uint8_t _scl, uint8_t _int, uint8_t _rst, u
 
 void TAMC_GT911::begin(uint8_t _addr) {
   addr = _addr;
-  Wire.begin((int)pinSda, (int)pinScl);
-  reset();
+  busReady = Wire.begin((int)pinSda, (int)pinScl);
+  if (busReady) {
+    Wire.setTimeOut(20);
+    reset();
+  }
 }
 void TAMC_GT911::reset() {
+  configValid = false;
+  isTouched = false;
+  touches = 0;
+  if (!busReady) return;
   pinMode(pinInt, OUTPUT);
   pinMode(pinRst, OUTPUT);
   digitalWrite(pinInt, 0);
@@ -29,12 +36,12 @@ void TAMC_GT911::reset() {
   pinMode(pinInt, INPUT);
   // attachInterrupt(pinInt, TAMC_GT911::onInterrupt, RISING);
   delay(50);
-  readBlockData(configBuf, GT911_CONFIG_START, GT911_CONFIG_SIZE);
-  setResolution(width, height);
+  configValid = readBlockData(configBuf, GT911_CONFIG_START, sizeof(configBuf));
+  if (configValid) setResolution(width, height);
 }
 void TAMC_GT911::calculateChecksum() {
   uint8_t checksum = 0;
-  for (uint8_t i=0; i<GT911_CONFIG_SIZE; i++) {
+  for (size_t i = 0; i < GT911_CONFIG_CHKSUM - GT911_CONFIG_START; ++i) {
     checksum += configBuf[i];
   }
   checksum = (~checksum) + 1;
@@ -46,50 +53,58 @@ void TAMC_GT911::calculateChecksum() {
 // }
 void TAMC_GT911::reflashConfig() {
   calculateChecksum();
-  writeByteData(GT911_CONFIG_CHKSUM, configBuf[GT911_CONFIG_CHKSUM-GT911_CONFIG_START]);
-  writeByteData(GT911_CONFIG_FRESH, 1);
+  if (writeByteData(GT911_CONFIG_CHKSUM, configBuf[GT911_CONFIG_CHKSUM-GT911_CONFIG_START]))
+    writeByteData(GT911_CONFIG_FRESH, 1);
 }
 void TAMC_GT911::setRotation(uint8_t rot) {
   rotation = rot;
 }
 void TAMC_GT911::setResolution(uint16_t _width, uint16_t _height) {
+  if (!configValid) return;
   configBuf[GT911_X_OUTPUT_MAX_LOW - GT911_CONFIG_START] = lowByte(_width);
   configBuf[GT911_X_OUTPUT_MAX_HIGH - GT911_CONFIG_START] = highByte(_width);
   configBuf[GT911_Y_OUTPUT_MAX_LOW - GT911_CONFIG_START] = lowByte(_height);
   configBuf[GT911_Y_OUTPUT_MAX_HIGH - GT911_CONFIG_START] = highByte(_height);
+  for (unsigned i = 0; i < 4; ++i) {
+    const uint16_t reg = GT911_X_OUTPUT_MAX_LOW + i;
+    if (!writeByteData(reg, configBuf[reg - GT911_CONFIG_START])) return;
+  }
   reflashConfig();
 }
 // void TAMC_GT911::setOnRead(void (*isr)()) {
 //   onRead = isr;
 // }
-void TAMC_GT911::read(void) {
-  // Serial.println("TAMC_GT911::read");
-  uint8_t data[7];
+TouchSample TAMC_GT911::read(void) {
+  uint8_t pointInfo;
+  if (!readBlockData(&pointInfo, GT911_POINT_INFO, 1)) {
+    touches = 0;
+    isTouched = false;
+    isLargeDetect = 0;
+    return TouchSample::Error;
+  }
+  const auto status = touchSampleStatus(pointInfo);
+  if (status == TouchSample::Unchanged) return status;
 
-  uint8_t pointInfo = readByteData(GT911_POINT_INFO);
-  uint8_t bufferStatus = pointInfo >> 7 & 1;
-  isLargeDetect = pointInfo >> 6 & 1;
-  touches = pointInfo & 0xF;
-  // Serial.print("bufferStatus: ");Serial.println(bufferStatus);
-  // Serial.print("largeDetect: ");Serial.println(isLargeDetect);
-  // Serial.print("proximityValid: ");Serial.println(proximityValid);
-  // Serial.print("haveKey: ");Serial.println(haveKey);
-  // Serial.print("touches: ");Serial.println(touches);
-  isTouched = touches > 0;
-  if (bufferStatus == 1 && isTouched) {
-    for (uint8_t i=0; i<touches; i++) {
-      readBlockData(data, GT911_POINT_1 + i * 8, 7);
+  const uint8_t count = pointInfo & 0x0f;
+  bool valid = status == TouchSample::Frame;
+  for (uint8_t i = 0; valid && i < count; ++i) {
+    uint8_t data[7];
+    valid = readBlockData(data, GT911_POINT_1 + i * 8, sizeof(data));
+    if (valid) {
       points[i] = readPoint(data);
+      valid = points[i].x <= width && points[i].y <= height;
     }
   }
-  writeByteData(GT911_POINT_INFO, 0);
+  valid = writeByteData(GT911_POINT_INFO, 0) && valid;
+  isLargeDetect = valid && (pointInfo & 0x40);
+  touches = valid ? count : 0;
+  isTouched = touches > 0;
+  return valid ? TouchSample::Frame : TouchSample::Error;
 }
-TP_Point TAMC_GT911::readPoint(uint8_t *data) {
+TouchPoint TAMC_GT911::readPoint(const uint8_t *data) {
   uint16_t temp;
-  uint8_t id = data[0];
   uint16_t x = data[1] + (data[2] << 8);
   uint16_t y = data[3] + (data[4] << 8);
-  uint16_t size = data[5] + (data[6] << 8);
   switch (rotation){
     case ROTATION_NORMAL:
       x = width - x;
@@ -112,58 +127,33 @@ TP_Point TAMC_GT911::readPoint(uint8_t *data) {
     default:
       break;
   }
-  return TP_Point(id, x, y, size);
+  return {x, y, uint8_t(data[0] & 0x0f)};
 }
-void TAMC_GT911::writeByteData(uint16_t reg, uint8_t val) {
+bool TAMC_GT911::writeByteData(uint16_t reg, uint8_t val) {
+  if (!busReady) return false;
   Wire.beginTransmission(addr);
   Wire.write(highByte(reg));
   Wire.write(lowByte(reg));
   Wire.write(val);
-  Wire.endTransmission();
+  return Wire.endTransmission() == 0;
 }
-uint8_t TAMC_GT911::readByteData(uint16_t reg) {
-  uint8_t x;
-  Wire.beginTransmission(addr);
-  Wire.write(highByte(reg));
-  Wire.write(lowByte(reg));
-  Wire.endTransmission();
-  Wire.requestFrom(addr, (uint8_t)1);
-  x = Wire.read();
-  return x;
-}
-void TAMC_GT911::writeBlockData(uint16_t reg, uint8_t *val, uint8_t size) {
-  Wire.beginTransmission(addr);
-  Wire.write(highByte(reg));
-  Wire.write(lowByte(reg));
-  // Wire.write(val, size);
-  for (uint8_t i=0; i<size; i++) {
-    Wire.write(val[i]);
+bool TAMC_GT911::readBlockData(uint8_t *buf, uint16_t reg, size_t size) {
+  if (!busReady) return false;
+  // Arduino-ESP32 2.0.9 does not bound requestFrom() by the allocated Wire RX buffer.
+  while (size) {
+    const size_t count = min<size_t>(size, 32);
+    Wire.beginTransmission(addr);
+    Wire.write(highByte(reg));
+    Wire.write(lowByte(reg));
+    if (Wire.endTransmission(false) != 0 || Wire.requestFrom(uint16_t(addr), count, true) != count) return false;
+    for (size_t i = 0; i < count; ++i) {
+      const int value = Wire.read();
+      if (value < 0) return false;
+      *buf++ = uint8_t(value);
+    }
+    reg += count;
+    size -= count;
   }
-  Wire.endTransmission();
-}
-void TAMC_GT911::readBlockData(uint8_t *buf, uint16_t reg, uint8_t size) {
-  Wire.beginTransmission(addr);
-  Wire.write(highByte(reg));
-  Wire.write(lowByte(reg));
-  Wire.endTransmission();
-  Wire.requestFrom(addr, size);
-  for (uint8_t i=0; i<size; i++) {
-    buf[i] = Wire.read();
-  }
-}
-TP_Point::TP_Point(void) {
-  id = x = y = size = 0;
-}
-TP_Point::TP_Point(uint8_t _id, uint16_t _x, uint16_t _y, uint16_t _size) {
-  id = _id;
-  x = _x;
-  y = _y;
-  size = _size;
-}
-bool TP_Point::operator==(TP_Point point) {
-  return ((point.x == x) && (point.y == y) && (point.size == size));
-}
-bool TP_Point::operator!=(TP_Point point) {
-  return ((point.x != x) || (point.y != y) || (point.size != size));
+  return true;
 }
 #endif

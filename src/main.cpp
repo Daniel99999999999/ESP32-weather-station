@@ -14,6 +14,9 @@
 #include "app_state.h"
 #include "city_runtime.h"
 #include "temperature_colors.h"
+#include "hardware_diagnostics.h"
+#include "map_diagnostic_tests.h"
+#include "weather_maps.h"
 
 #include "ambient.h"
 #include "ambient_service.h"
@@ -60,9 +63,10 @@ const RectangleDef NAV_TARNOWITZ_BUTTON = {22, 198, 124, 34};
 const RectangleDef NAV_GRAPH_BUTTON = {174, 198, 124, 34};
 const RectangleDef NAV_DEBUG_BUTTON = {22, 246, 124, 34};
 const RectangleDef NAV_MENU_BUTTON = {174, 246, 124, 34};
+#if defined(WEATHER_MAPS_STAGE1)
+const RectangleDef NAV_MAPS_BUTTON = {22, 294, 276, 34};
+#endif
 const RectangleDef MAIN_NIGHT_TOGGLE_BUTTON = {6, 10, 42, 18};
-const uint32_t NAV_OVERLAY_LONG_PRESS_MS = 650U;
-const uint16_t NAV_OVERLAY_MOVE_TOLERANCE = 18U;
 const uint16_t COLOR_KIELCE = TFT_CYAN;
 const uint16_t COLOR_RAUEN = TFT_YELLOW;
 const uint16_t COLOR_TARNOWITZ = TFT_MAGENTA;
@@ -70,6 +74,12 @@ const uint16_t COLOR_GRAPH = TFT_GREEN;
 const uint16_t COLOR_DEBUG = TFT_ORANGE;
 const uint16_t COLOR_MENU = 0xd7e0;
 constexpr uint8_t DEBUG_LINE_COUNT = 16;
+const RectangleDef DEBUG_HARDWARE_BUTTON = {222, 42, 86, 27};
+bool g_debugHardwareView = false;
+bool g_littleFsMounted = false;
+#if defined(MAP_DIAG_PNG)
+bool g_diagPngPreview = false;
+#endif
 uint16_t g_cityUiColors[CITY_COUNT] = {COLOR_KIELCE, COLOR_RAUEN, COLOR_TARNOWITZ};
 TemperatureColors g_temperatureColors = DEFAULT_TEMPERATURE_COLORS;
 
@@ -89,7 +99,10 @@ enum MenuScreen : uint8_t {
   MENU_COLORS,
   MENU_RGB,
   MENU_TOUCH,
-  MENU_TEMP_COLORS
+  MENU_TEMP_COLORS,
+#if defined(WEATHER_MAPS_CONFIG)
+  MENU_MAPS
+#endif
 };
 
 enum LcdBrightnessMode : uint8_t {
@@ -150,6 +163,17 @@ const RectangleDef MENU_HOME_BRIGHTNESS_BUTTON = {24, 146, 128, 58};
 const RectangleDef MENU_HOME_COLORS_BUTTON = {168, 146, 128, 58};
 const RectangleDef MENU_HOME_RGB_BUTTON = {24, 220, 128, 58};
 const RectangleDef MENU_HOME_TOUCH_BUTTON = {168, 220, 128, 58};
+#if defined(WEATHER_MAPS_CONFIG)
+const RectangleDef MENU_HOME_MAPS_BUTTON = {24, 294, 272, 58};
+const RectangleDef MENU_MAPS_DEFAULTS_BUTTON = {14, 422, 292, 28};
+constexpr uint16_t MENU_MAPS_Y[] = {121, 153, 185, 217, 277, 309, 369};
+static_assert(sizeof(MENU_MAPS_Y) / sizeof(*MENU_MAPS_Y) == WeatherMaps::OptionCount, "Missing map menu row");
+constexpr uint8_t ALL_MAP_ROWS = (1U << WeatherMaps::OptionCount) - 1;
+uint8_t g_menuMapRows = 0;
+bool g_menuMapsUart = false;
+
+RectangleDef menuMapRow(uint8_t row) { return {14, MENU_MAPS_Y[row], 292, 27}; }
+#endif
 const RectangleDef MENU_VIEW_SECONDS_BOX = {26, 88, 22, 22};
 const RectangleDef MENU_VIEW_FORECAST_BOX = {26, 128, 22, 22};
 const RectangleDef MENU_VIEW_SUN_BOX = {26, 168, 22, 22};
@@ -219,13 +243,10 @@ char g_debugLdrLine[64] = "";
 bool g_smoothFontLoaded = false;
 String g_loadedSmoothFont = "";
 bool g_navOverlayVisible = false;
-bool g_navLongPressTriggered = false;
-bool g_navOverlayTapArmed = false;
 bool g_touchConsumeUntilRelease = false;
+bool g_touchInputFault = false;
+TouchGesture g_touchGesture;
 LcdBrightnessMode g_lcdBrightnessMode = LCD_MODE_AUTO;
-uint32_t g_touchPressStartMs = 0;
-uint16_t g_touchPressStartX = 0;
-uint16_t g_touchPressStartY = 0;
 int8_t g_overlayPressedButton = -1;
 MenuScreen g_menuScreen = MENU_HOME;
 MenuDraftState g_menuDraft = {};
@@ -285,7 +306,10 @@ enum MenuDirtyFlag : uint32_t {
   MENU_DIRTY_TOUCH_STATIC = 1UL << 13,
   MENU_DIRTY_TOUCH_DYNAMIC= 1UL << 14,
   MENU_DIRTY_TEMP_COLORS_STATIC = 1UL << 15,
-  MENU_DIRTY_TEMP_COLORS_DYNAMIC = 1UL << 16
+  MENU_DIRTY_TEMP_COLORS_DYNAMIC = 1UL << 16,
+#if defined(WEATHER_MAPS_CONFIG)
+  MENU_DIRTY_MAPS_DYNAMIC = 1UL << 17
+#endif
 };
 
 enum MenuWifiDirtyFlag : uint32_t {
@@ -406,6 +430,10 @@ void handleMenuWifiPressedRelease();
 void sampleTemperatureHistory(uint32_t nowMs);
 void setActiveCity(uint8_t cityIndex, bool forceRender);
 void navigateToPage(AppPage page, int8_t cityIndex);
+#if defined(WEATHER_MAPS_STAGE1)
+void openWeatherMaps(bool uart);
+void serviceWeatherMaps();
+#endif
 void syncCityCacheFromAppState();
 const CurrentWeatherViewState& getDisplayedWeather();
 const ForecastViewState& getDisplayedForecast();
@@ -449,20 +477,42 @@ void setup(void) {
   initDisplayStack();
   showBootScreen();
   startConnectivityServices();
+  diagnosticsPrintMemory("startup", "ready");
+#if defined(WEATHER_MAPS_STAGE1)
+  WeatherMaps::setup(tft);
+#endif
+#if defined(MAP_DIAGNOSTIC_TESTS)
+  mapDiagnosticsAnnounce();
+#endif
 }
 
 // Główna pętla utrzymuje firmware responsywny: OTA, UI i krótki yield.
 void loop(void) {
   serviceOta();
+#if defined(WEATHER_MAPS_STAGE1)
+  serviceWeatherMaps();
+#endif
   serviceRescueUi();
+  diagnosticsTick();
+#if defined(MAP_DIAGNOSTIC_TESTS)
+  const bool preview = mapDiagnosticsTick(tft, g_currentPage == PAGE_DEBUG && g_debugHardwareView && !g_navOverlayVisible,
+                                          g_otaInProgress);
+#if defined(MAP_DIAG_PNG)
+  g_diagPngPreview = preview;
+#else
+  (void)preview;
+#endif
+#endif
   delay(10);
 }
 
 void initBootCore() {
   Serial.begin(115200);
   delay(50);
+  Serial.println("[BOOT] Firmware " VERSION);
   logBanner();
-  logMemoryStats();
+  diagnosticsInit();
+  diagnosticsPrintMemory("startup", "before-peripherals");
 }
 
 // Konfiguruje sprzęt bazowy, który musi działać jeszcze przed startem sieci.
@@ -562,7 +612,12 @@ void initRuntimeState() {
 void initDisplayStack() {
   initJpegDecoder();
   initTft(&tft);
-  initFileSystem();
+  g_littleFsMounted = initFileSystem();
+  diagnosticsPrintHardware(g_littleFsMounted);
+
+#if defined(WEATHER_MAPS_STAGE1)
+  Serial.println("[MAP] boot: display and FS ready");
+#endif
 
   ui = new GfxUi(&tft);
   if (ui == nullptr) {
@@ -572,6 +627,9 @@ void initDisplayStack() {
 
 void showBootScreen() {
   repaint();
+#if defined(WEATHER_MAPS_STAGE1)
+  Serial.println("[MAP] boot: splash ready");
+#endif
 }
 
 void startConnectivityServices() {
@@ -811,7 +869,7 @@ void repaint() {
   }
 
   drawTextWithSmoothFont(FONT_VLW_UI_16, String(APP_NAME), centerWidth, tft.height() - 50, TC_DATUM, TFT_WHITE);
-  drawTextWithSmoothFont(FONT_VLW_UI_16, String(VERSION), centerWidth, tft.height() - 30, TC_DATUM, TFT_WHITE);
+  drawTextWithSmoothFont(FONT_VLW_UI_16, "Firmware " VERSION, centerWidth, tft.height() - 30, TC_DATUM, TFT_WHITE);
   drawProgress("Uruchamianie...", 5);
 }
 
@@ -820,6 +878,7 @@ void clearPageSurface() {
 }
 
 void syncTime(void) {
+  const NetworkMemoryProbe memory("ntp-config");
   // SNTP ponawia próby w tle; nie czekamy na odpowiedź w wątku UI.
   configTzTime(TIMEZONE, "pool.ntp.org", "time.google.com", "time.nist.gov");
   g_timeSyncStarted = true;
@@ -885,9 +944,14 @@ void renderRescueStatsScreen() {
 }
 
 void renderRescueDebugScreen() {
+#if defined(MAP_DIAG_PNG)
+  mapDiagnosticsResetPreview();
+  g_diagPngPreview = false;
+#endif
   g_currentPage = PAGE_DEBUG;
   clearPageSurface();
   drawTextWithSmoothFont(FONT_VLW_UI_16, "Firmware " VERSION, centerWidth, 20, TC_DATUM, TFT_WHITE);
+  drawMenuButton(DEBUG_HARDWARE_BUTTON, g_debugHardwareView ? "Dane" : "Sprzęt", COLOR_DEBUG, false, false);
   updateRescueDebug(true);
   g_lastFullPageRenderMs = millis();
 }
@@ -1389,6 +1453,9 @@ void setActiveCity(uint8_t cityIndex, bool forceRender) {
 }
 
 void navigateToPage(AppPage page, int8_t cityIndex) {
+#if defined(WEATHER_MAPS_STAGE1)
+  if (g_currentPage == PAGE_MAPS && page != PAGE_MAPS) WeatherMaps::close();
+#endif
   g_navOverlayVisible = false;
   resetTouchInteractionState();
   g_touchConsumeUntilRelease = true;
@@ -1403,6 +1470,76 @@ void navigateToPage(AppPage page, int8_t cityIndex) {
   }
   renderCurrentRescuePage();
 }
+
+#if defined(WEATHER_MAPS_STAGE1)
+void openWeatherMaps(bool uart) {
+  if (g_currentPage == PAGE_MAPS) return;
+  unloadSmoothFontCached();
+  WeatherMaps::open(g_activeCityIndex, uart);
+  navigateToPage(PAGE_MAPS, -1);
+}
+
+#if defined(WEATHER_MAPS_CONFIG)
+void printMapOption(uint8_t row) {
+  char line[64];
+  WeatherMaps::describeOption(WeatherMaps::Option(row), line, sizeof(line));
+  Serial.printf("[MAP] %u %s\n", row + 1U, line);
+}
+
+bool serviceMapSettingsKey(char key) {
+  const bool configuring = g_currentPage == PAGE_MENU && g_menuScreen == MENU_MAPS;
+  if (key == 'K' && !configuring &&
+      (g_currentPage == PAGE_MAIN || g_currentPage == PAGE_MAPS ||
+       (g_currentPage == PAGE_MENU && g_menuScreen == MENU_HOME))) {
+    const int8_t city = g_currentPage == PAGE_MAPS ? WeatherMaps::city() : -1;
+    g_menuScreen = MENU_MAPS;
+    g_menuMapsUart = true;
+    invalidateMenuFull();
+    navigateToPage(PAGE_MENU, city);
+  } else if (!configuring) {
+    return false;
+  }
+  if (key == 'K' || key == '?') {
+    Serial.printf("[MAP] activeCities=%u\n", unsigned(activeCityCount()));
+    Serial.println("[MAP] Ustawienia: 1–7 zmień, D domyślne, x wróć, m mapy");
+    for (uint8_t row = 0; row < WeatherMaps::OptionCount; ++row) printMapOption(row);
+  } else if (key >= '1' && key < '1' + WeatherMaps::OptionCount) {
+    const uint8_t row = key - '1';
+    handleMenuPressedTargetRelease(300 + row);
+    printMapOption(row);
+  } else if (key == 'D') {
+    handleMenuPressedTargetRelease(300 + WeatherMaps::OptionCount);
+    for (uint8_t row = 0; row < WeatherMaps::OptionCount; ++row) printMapOption(row);
+  } else if (key == 'x') {
+    handleMenuPressedTargetRelease(1);
+  } else {
+    return false;
+  }
+  return true;
+}
+#endif
+
+void serviceWeatherMaps() {
+  for (uint8_t read = 0; read < 8 && Serial.available(); ++read) {
+    const char key = Serial.read();
+    if (g_otaInProgress) continue;
+#if defined(WEATHER_MAPS_CONFIG)
+    if (serviceMapSettingsKey(key)) continue;
+#endif
+    if (key == 'm') openWeatherMaps(true);
+    else if ((g_currentPage == PAGE_MAPS || key == '?') && WeatherMaps::command(key, activeCityCount()))
+      navigateToPage(PAGE_MAIN, WeatherMaps::city());
+  }
+  WeatherMaps::tick(g_otaInProgress);
+}
+#endif
+
+#if defined(MAP_DIAG_PNG)
+void mapDiagnosticsShowHardwarePage() {
+  g_debugHardwareView = true;
+  navigateToPage(PAGE_DEBUG, -1);
+}
+#endif
 
 void syncCityCacheFromAppState() {
   for (uint8_t cityIndex = 0; cityIndex < activeCityCount(); cityIndex++) {
@@ -1540,7 +1677,7 @@ void formatIpAddressToText(const IPAddress &ip, char *out, size_t outSize) {
 bool parseIpAddressFromText(const char *text, IPAddress &out) {
   int a = 0, b = 0, c = 0, d = 0;
   char extra;
-  if (sscanf(text, "%d.%d.%d.%d%c", &a, &b, &c, &d, &extra) != 4) {
+  if (siscanf(text, "%d.%d.%d.%d%c", &a, &b, &c, &d, &extra) != 4) {
     return false;
   }
   if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) {
@@ -1782,12 +1919,8 @@ MenuWifiApplyResult applyMenuWifiDraftToRuntime() {
 
 void resetTouchInteractionState() {
   g_touchWasActive = false;
-  g_navLongPressTriggered = false;
-  g_navOverlayTapArmed = false;
   g_touchConsumeUntilRelease = false;
-  g_touchPressStartMs = 0;
-  g_touchPressStartX = g_touchX;
-  g_touchPressStartY = g_touchY;
+  g_touchGesture.reset();
   g_overlayPressedButton = -1;
   g_menuPressedTarget = 0;
 }
@@ -1893,6 +2026,9 @@ uint32_t getMenuDynamicDirtyFlag(MenuScreen screen) {
     case MENU_BRIGHTNESS: return MENU_DIRTY_BRIGHT_DYNAMIC;
     case MENU_COLORS: return MENU_DIRTY_COLORS_DYNAMIC;
     case MENU_TEMP_COLORS: return MENU_DIRTY_TEMP_COLORS_DYNAMIC;
+#if defined(WEATHER_MAPS_CONFIG)
+    case MENU_MAPS: return MENU_DIRTY_MAPS_DYNAMIC;
+#endif
     case MENU_RGB:  return MENU_DIRTY_RGB_DYNAMIC;
     case MENU_TOUCH:return MENU_DIRTY_TOUCH_DYNAMIC;
     default:        return 0;
@@ -2080,8 +2216,10 @@ void serviceMenuWifiScan(uint32_t nowMs) {
     g_menuWifiScanCount = 0;
     setMenuWifiStatus("Szukam sieci...");
     WiFi.scanDelete();
+    diagnosticsPrintMemory("wifi-scan", "before");
     const int scanStart = WiFi.scanNetworks(true, true);
     if (scanStart == WIFI_SCAN_FAILED) {
+      diagnosticsPrintMemory("wifi-scan", "start-failed", millis() - g_menuWifiScanStartedMs);
       if (g_menuWifiScanAttempt < 2) {
         g_menuWifiScanRequested = true;
       } else {
@@ -2100,6 +2238,7 @@ void serviceMenuWifiScan(uint32_t nowMs) {
   if (scanState == WIFI_SCAN_RUNNING) {
     if ((nowMs - g_menuWifiScanStartedMs) > 15000U) {
       WiFi.scanDelete();
+      diagnosticsPrintMemory("wifi-scan", "timeout", millis() - g_menuWifiScanStartedMs);
       g_menuWifiScanInProgress = false;
       setMenuWifiStatus("Przekroczono czas skanu.");
       if (g_currentPage == PAGE_MENU && g_menuScreen == MENU_WIFI && g_menuWifiScreen == MENU_WIFI_NETWORKS) {
@@ -2111,6 +2250,7 @@ void serviceMenuWifiScan(uint32_t nowMs) {
   }
 
   if (scanState == WIFI_SCAN_FAILED) {
+    diagnosticsPrintMemory("wifi-scan", "failed", millis() - g_menuWifiScanStartedMs);
     g_menuWifiScanInProgress = false;
     if (g_menuWifiScanAttempt < 2) {
       requestMenuWifiScan(false);
@@ -2126,6 +2266,7 @@ void serviceMenuWifiScan(uint32_t nowMs) {
 
   g_menuWifiScanInProgress = false;
   scanMenuWifiNetworks();
+  diagnosticsPrintMemory("wifi-scan", "after", millis() - g_menuWifiScanStartedMs);
   if (g_menuWifiScanCount == 0 && g_menuWifiScanAttempt < 2) {
     requestMenuWifiScan(false);
   }
@@ -2880,8 +3021,19 @@ int16_t getMenuPressedTargetAt(uint16_t x, uint16_t y) {
     if (pointInRect(x, y, MENU_HOME_COLORS_BUTTON)) return 13;
     if (pointInRect(x, y, MENU_HOME_RGB_BUTTON)) return 14;
     if (pointInRect(x, y, MENU_HOME_TOUCH_BUTTON)) return 15;
+#if defined(WEATHER_MAPS_CONFIG)
+    if (pointInRect(x, y, MENU_HOME_MAPS_BUTTON)) return 16;
+#endif
     return 0;
   }
+
+#if defined(WEATHER_MAPS_CONFIG)
+  if (g_menuScreen == MENU_MAPS) {
+    for (uint8_t row = 0; row < WeatherMaps::OptionCount; ++row)
+      if (pointInRect(x, y, menuMapRow(row))) return 300 + row;
+    return pointInRect(x, y, MENU_MAPS_DEFAULTS_BUTTON) ? 300 + WeatherMaps::OptionCount : 0;
+  }
+#endif
 
   if (g_menuScreen == MENU_VIEW) {
     if (pointInRect(x, y, MENU_VIEW_SECONDS_BOX)) return 20;
@@ -3010,6 +3162,11 @@ void handleMenuPressedTargetRelease(int16_t target) {
       g_menuScreen = MENU_RGB;
     } else if (target == 15) {
       g_menuScreen = MENU_TOUCH;
+#if defined(WEATHER_MAPS_CONFIG)
+    } else if (target == 16) {
+      g_menuScreen = MENU_MAPS;
+      g_menuMapsUart = false;
+#endif
     } else {
       return;
     }
@@ -3018,6 +3175,22 @@ void handleMenuPressedTargetRelease(int16_t target) {
     updateRescueMenu(false);
     return;
   }
+
+#if defined(WEATHER_MAPS_CONFIG)
+  if (g_menuScreen == MENU_MAPS) {
+    if (target == 300 + WeatherMaps::OptionCount) {
+      WeatherMaps::resetOptions();
+      g_menuMapRows = ALL_MAP_ROWS;
+    } else if (target >= 300 && target < 300 + WeatherMaps::OptionCount) {
+      const uint8_t row = target - 300;
+      WeatherMaps::cycleOption(WeatherMaps::Option(row));
+      g_menuMapRows |= 1U << row;
+    } else return;
+    invalidateMenuScreen(MENU_MAPS, false, true);
+    updateRescueMenu(false);
+    return;
+  }
+#endif
 
   if (g_menuScreen == MENU_VIEW) {
     if (target == 20) g_menuDraft.showSeconds = !g_menuDraft.showSeconds;
@@ -3366,18 +3539,26 @@ int8_t getOverlayButtonAt(uint16_t x, uint16_t y) {
   if (pointInRect(x, y, NAV_GRAPH_BUTTON)) return 3;
   if (pointInRect(x, y, NAV_DEBUG_BUTTON)) return 4;
   if (pointInRect(x, y, NAV_MENU_BUTTON)) return 5;
+#if defined(WEATHER_MAPS_STAGE1)
+  if (pointInRect(x, y, NAV_MAPS_BUTTON)) return 6;
+#endif
   return -1;
 }
 
 void renderNavOverlay() {
   const uint16_t overlayFill = 0x0861;
-  for (int16_t y = 132; y < 300; y += 4) {
+#if defined(WEATHER_MAPS_STAGE1)
+  constexpr int16_t bottom = 344;
+#else
+  constexpr int16_t bottom = 296;
+#endif
+  for (int16_t y = 132; y < bottom + 4; y += 4) {
     for (int16_t x = 12 + ((y / 4) % 2) * 2; x < 308; x += 4) {
       tft.fillRect(x, y, 2, 2, overlayFill);
     }
   }
 
-  tft.drawRoundRect(12, 132, 296, 164, 10, 0x4228);
+  tft.drawRoundRect(12, 132, 296, bottom - 132, 10, 0x4228);
   const bool activeKielce = (g_currentPage == PAGE_MAIN && g_activeCityIndex == 0);
   const bool activeRauen = (g_currentPage == PAGE_MAIN && g_activeCityIndex == 1);
   const bool activeTarnowitz = (g_currentPage == PAGE_MAIN && g_activeCityIndex == OPTIONAL_CITY_INDEX);
@@ -3393,6 +3574,9 @@ void renderNavOverlay() {
   drawOverlayButton(NAV_GRAPH_BUTTON, "Wykres", COLOR_GRAPH, activeGraph, g_overlayPressedButton == 3);
   drawOverlayButton(NAV_DEBUG_BUTTON, "Debug", COLOR_DEBUG, activeDebug, g_overlayPressedButton == 4);
   drawOverlayButton(NAV_MENU_BUTTON, "Menu", COLOR_MENU, activeMenu, g_overlayPressedButton == 5);
+#if defined(WEATHER_MAPS_STAGE1)
+  drawOverlayButton(NAV_MAPS_BUTTON, "Mapy", TFT_CYAN, false, g_overlayPressedButton == 6);
+#endif
 }
 
 void hideNavOverlay() {
@@ -3445,6 +3629,9 @@ bool handleOverlayTap(uint16_t x, uint16_t y) {
     navigateToPage(PAGE_MENU, -1);
     return true;
   }
+#if defined(WEATHER_MAPS_STAGE1)
+  if (selection == 6) { openWeatherMaps(false); return true; }
+#endif
 
   hideNavOverlay();
   return true;
@@ -3482,6 +3669,38 @@ const char* getMainWeatherIconNameByOwmIcon(const char *owmIcon, uint16_t weathe
   return getMainWeatherIconName(weatherId);
 }
 
+static void updateHardwareDebug(bool force) {
+  const DiagnosticHardware &hw = diagnosticHardware();
+  const DiagnosticMemory m = diagnosticMemory();
+  const auto kib = [](uint32_t bytes) { return static_cast<unsigned long>(bytes / 1024U); };
+  char line[120];
+  uint8_t row = 0;
+  auto draw = [&]() {
+    drawDebugLineIfChanged(row, 77 + row * 24, 14, line, force);
+    ++row;
+  };
+  snprintf(line, sizeof(line), "%s r%u, %u rdzenie, %lu MHz", hw.chip, hw.revision, hw.cores, (unsigned long)hw.cpuMhz); draw();
+  snprintf(line, sizeof(line), "Flash: %lu KiB, %s %lu MHz", kib(hw.flashBytes), diagnosticFlashMode(), (unsigned long)(hw.flashHz / 1000000U)); draw();
+  snprintf(line, sizeof(line), "Firmware / OTA: %lu / %lu KiB", kib(hw.imageBytes), kib(hw.otaSlot)); draw();
+  snprintf(line, sizeof(line), "Heap wolny / całość: %lu / %lu KiB", kib(m.free), kib(m.total)); draw();
+  snprintf(line, sizeof(line), "Heap minimum: %lu KiB", kib(m.minimum)); draw();
+  snprintf(line, sizeof(line), "Blok wewn. max: %lu KiB", kib(m.largestInternal)); draw();
+  snprintf(line, sizeof(line), "DMA wolne: %lu KiB", kib(m.dmaFree)); draw();
+  snprintf(line, sizeof(line), "PSRAM: %s, %lu / %lu KiB wolne", hw.psramDetected ? "tak" : "nie", kib(m.psramFree), kib(m.psramTotal)); draw();
+  if (g_littleFsMounted) {
+    const size_t total = LittleFS.totalBytes(), used = LittleFS.usedBytes();
+    snprintf(line, sizeof(line), "LittleFS: %lu / %lu / %lu KiB", kib(total), kib(used), kib(total >= used ? total - used : 0));
+  } else {
+    snprintf(line, sizeof(line), "LittleFS: niezamontowany");
+  }
+  draw();
+  snprintf(line, sizeof(line), "LittleFS: całość / użyte / wolne"); draw();
+  snprintf(line, sizeof(line), "Zapas stosu loop min: %lu B", (unsigned long)diagnosticLoopStackMinimum()); draw();
+  const unsigned long uptime = diagnosticUptimeSeconds();
+  snprintf(line, sizeof(line), "Czas pracy: %lum %lus", uptime / 60U, uptime % 60U); draw();
+  snprintf(line, sizeof(line), "Powód resetu: %s", diagnosticResetName()); draw();
+}
+
 void updateRescueDebug(bool force) {
   if (g_currentPage != PAGE_DEBUG) {
     return;
@@ -3489,6 +3708,14 @@ void updateRescueDebug(bool force) {
 
   const uint32_t nowMs = millis();
   if (!force && (nowMs - g_lastDebugRenderMs) < 1000U) {
+    return;
+  }
+  if (g_debugHardwareView) {
+#if defined(MAP_DIAG_PNG)
+    if (g_diagPngPreview) return;
+#endif
+    updateHardwareDebug(force);
+    g_lastDebugRenderMs = nowMs;
     return;
   }
 
@@ -3508,22 +3735,6 @@ void updateRescueDebug(bool force) {
     }
   };
 
-  auto bootReasonText = []() -> const char* {
-    switch (esp_reset_reason()) {
-      case ESP_RST_POWERON:   return "power on";
-      case ESP_RST_EXT:       return "pin reset";
-      case ESP_RST_SW:        return "software";
-      case ESP_RST_PANIC:     return "panic";
-      case ESP_RST_INT_WDT:   return "int wdt";
-      case ESP_RST_TASK_WDT:  return "task wdt";
-      case ESP_RST_WDT:       return "wdt";
-      case ESP_RST_DEEPSLEEP: return "deep sleep";
-      case ESP_RST_BROWNOUT:  return "brownout";
-      case ESP_RST_SDIO:      return "sdio";
-      default:                return "nieznany";
-    }
-  };
-
   auto shortenRadTimestamp = [](const char *dateEnd, char *buf, size_t bufSize) {
     if (bufSize == 0) {
       return;
@@ -3535,11 +3746,11 @@ void updateRescueDebug(bool force) {
     }
 
     int Y, M, D, h, m, s;
-    if (sscanf(dateEnd, "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &m, &s) == 6) {
+    if (siscanf(dateEnd, "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &m, &s) == 6) {
       snprintf(buf, bufSize, "%02d-%02d %02d:%02d", M, D, h, m);
       return;
     }
-    if (sscanf(dateEnd, "%d-%d-%d %d:%d", &Y, &M, &D, &h, &m) == 5) {
+    if (siscanf(dateEnd, "%d-%d-%d %d:%d", &Y, &M, &D, &h, &m) == 5) {
       snprintf(buf, bufSize, "%02d-%02d %02d:%02d", M, D, h, m);
       return;
     }
@@ -3559,7 +3770,7 @@ void updateRescueDebug(bool force) {
   }
   drawDebugLineIfChanged(1, 100, 16, timestampLine.c_str(), force);
 
-  snprintf(lineBuf, sizeof(lineBuf), "Powód resetu: %s", bootReasonText());
+  snprintf(lineBuf, sizeof(lineBuf), "Powód resetu: %s", diagnosticResetName());
   drawDebugLineIfChanged(2, 124, 16, lineBuf, force);
   char cityValue[96];
   for (uint8_t city = 0; city < activeCityCount(); city++) {
@@ -3959,8 +4170,35 @@ void updateRescueMenu(bool force) {
         drawMenuCard(MENU_HOME_COLORS_BUTTON, "Kolory", TFT_RED);
         drawMenuCard(MENU_HOME_RGB_BUTTON, "RGB LED", COLOR_DEBUG);
         drawMenuCard(MENU_HOME_TOUCH_BUTTON, "Test dotyku", COLOR_KIELCE);
+#if defined(WEATHER_MAPS_CONFIG)
+        drawMenuCard(MENU_HOME_MAPS_BUTTON, "Mapy pogodowe", TFT_CYAN);
+#endif
       }
       break;
+
+#if defined(WEATHER_MAPS_CONFIG)
+    case MENU_MAPS: {
+      if (redrawStatic) {
+        drawMenuHeader("Mapy pogodowe");
+        const char *sections[] = {"CHMURY", "RADAR", "BURZE", "ANIMACJE"};
+        const int16_t y[] = {52, 100, 256, 348};
+        for (uint8_t i = 0; i < 4; ++i)
+          drawTextWithSmoothFont(FONT_VLW_UI_14, String(sections[i]), 14, y[i], TL_DATUM, TFT_CYAN);
+        drawTextWithSmoothFont(FONT_VLW_UI_14, String("Warstwa bieżąca: OpenWeather"),
+                               14, 73, TL_DATUM, TFT_LIGHTGREY);
+        drawMenuButton(MENU_MAPS_DEFAULTS_BUTTON, "Przywróć domyślne map", TFT_YELLOW, false, false);
+        g_menuMapRows = ALL_MAP_ROWS;
+      }
+      for (uint8_t row = 0; row < WeatherMaps::OptionCount; ++row) {
+        if (!(g_menuMapRows & (1U << row))) continue;
+        char line[64];
+        WeatherMaps::describeOption(WeatherMaps::Option(row), line, sizeof(line));
+        drawMenuButton(menuMapRow(row), line, TFT_WHITE, false, false);
+      }
+      g_menuMapRows = 0;
+      break;
+    }
+#endif
 
     case MENU_WIFI: {
       if (redrawDynamic) {
@@ -4219,6 +4457,11 @@ const char* getForecastIconName(uint16_t weatherId) {
 
 void renderCurrentRescuePage() {
   switch (g_currentPage) {
+#if defined(WEATHER_MAPS_STAGE1)
+    case PAGE_MAPS:
+      WeatherMaps::paint();
+      return;
+#endif
     case PAGE_DEBUG:
       renderRescueDebugScreen();
       return;
@@ -4285,18 +4528,76 @@ void sampleTemperatureHistory(uint32_t nowMs) {
   }
 }
 
+void handleMainWeatherGesture(const GestureEvent &g, uint32_t nowMs) {
+  if (const int step = weatherCityStep(g)) {
+    const int count = activeCityCount();
+    if (count > 1 && touchServiceAllowPageSwitch((uint8_t)getCurrentLcdPwm(), nowMs)) {
+#if defined(WEATHER_MAPS_CONFIG)
+      Serial.printf("[TOUCH] city swipe dx=%d dy=%d step=%d\n", g.dx, g.dy, step);
+#endif
+      navigateToPage(PAGE_MAIN, (g_activeCityIndex + count + step) % count);
+      g_touchConsumeUntilRelease = false;
+    }
+    return;
+  }
+  if (g.kind != GestureKind::Tap) return;
+  const bool fromBadge = pointInRect(g.x, g.y, MAIN_NIGHT_TOGGLE_BUTTON);
+  const bool toBadge = pointInRect(g.x + g.dx, g.y + g.dy, MAIN_NIGHT_TOGGLE_BUTTON);
+  if (fromBadge || toBadge) {
+    if (fromBadge && toBadge) toggleMainNightOverride();
+    return;
+  }
+
+#if defined(WEATHER_MAPS_STAGE1)
+  if (g_otaInProgress || !touchServiceAllowPageSwitch((uint8_t)getCurrentLcdPwm(), nowMs)) return;
+  if (!g.verifiedTap) {
+#if defined(WEATHER_MAPS_CONFIG)
+    Serial.println("[TOUCH] map tap ignored: insufficient samples");
+#endif
+    return;
+  }
+  openWeatherMaps(false);
+  g_touchConsumeUntilRelease = false;
+#endif
+}
+
 void serviceRescueTouch(uint32_t nowMs) {
+#if defined(WEATHER_MAPS_STAGE1)
+  if (WeatherMaps::uartMode()) return;
+#endif
+#if defined(WEATHER_MAPS_CONFIG)
+  // Like UART map navigation, keep this session independent of a faulty panel.
+  if (g_currentPage == PAGE_MENU && g_menuScreen == MENU_MAPS && g_menuMapsUart) return;
+#endif
   if (ts == nullptr) {
     return;
   }
 
-  ts->read();
+  const auto sample = ts->read();
+  if (sample == TouchSample::Error) {
+    g_touchInputFault = true;
+    g_touchGesture.reset();
+    g_menuPressedTarget = 0;
+    return;
+  }
+  if (g_touchInputFault) {
+    if (sample != TouchSample::Frame || ts->touches) return;
+    g_touchInputFault = false;
+  }
   const bool touchActive = ts->isTouched && ts->touches > 0;
+#if defined(MAP_DIAG_SD)
+  mapDiagnosticsTouchSample(touchActive);
+#endif
 
   if (touchActive) {
     g_touchX = ts->points[0].x;
     g_touchY = ts->points[0].y;
     g_touchSampleValid = true;
+  }
+
+  if (g_touchConsumeUntilRelease) {
+    if (!touchActive) g_touchConsumeUntilRelease = false;
+    return;
   }
 
   if (g_currentPage == PAGE_MENU) {
@@ -4358,76 +4659,38 @@ void serviceRescueTouch(uint32_t nowMs) {
     return;
   }
 
-  bool handledRelease = false;
-  if (!touchActive) {
-    if (!g_navOverlayVisible &&
-        g_currentPage == PAGE_MAIN &&
-        g_touchWasActive &&
-        !g_navLongPressTriggered &&
-        pointInRect(g_touchPressStartX, g_touchPressStartY, MAIN_NIGHT_TOGGLE_BUTTON) &&
-        pointInRect(g_touchX, g_touchY, MAIN_NIGHT_TOGGLE_BUTTON)) {
-      toggleMainNightOverride();
-      g_touchConsumeUntilRelease = false;
-      g_touchWasActive = false;
-      return;
-    }
-    if (g_navOverlayVisible && g_touchWasActive && !g_touchConsumeUntilRelease && g_navOverlayTapArmed) {
-      handledRelease = handleOverlayTap(g_touchX, g_touchY);
-    }
-    if (!handledRelease) {
-      if (g_navOverlayVisible && g_touchConsumeUntilRelease) {
-        g_navOverlayTapArmed = true;
-      }
+  const auto gesture = g_touchGesture.update(nowMs, sample, ts->points, ts->touches);
+#if defined(WEATHER_MAPS_STAGE1)
+  if (g_currentPage == PAGE_MAPS) {
+    if (WeatherMaps::touch(gesture)) {
+      navigateToPage(PAGE_MAIN, WeatherMaps::city());
       g_touchConsumeUntilRelease = false;
     }
-    if (g_navOverlayVisible && g_overlayPressedButton != -1) {
-      g_overlayPressedButton = -1;
-      renderNavOverlay();
-    }
-  }
-
-  if (touchActive && g_touchConsumeUntilRelease) {
-    g_touchWasActive = touchActive;
     return;
   }
-
-  if (touchActive && !g_touchWasActive) {
-    g_touchPressStartMs = nowMs;
-    g_touchPressStartX = g_touchX;
-    g_touchPressStartY = g_touchY;
-    g_navLongPressTriggered = false;
-
-    if (g_navOverlayVisible) {
-      const int8_t pressedButton = getOverlayButtonAt(g_touchX, g_touchY);
-      if (pressedButton != g_overlayPressedButton) {
-        g_overlayPressedButton = pressedButton;
-        renderNavOverlay();
-      }
-      g_touchWasActive = touchActive;
+#endif
+  if (g_navOverlayVisible) {
+    if (gesture.kind == GestureKind::Tap) {
+      handleOverlayTap(gesture.x + gesture.dx, gesture.y + gesture.dy);
       return;
     }
-
-  } else if (touchActive && g_currentPage != PAGE_MENU && !g_navOverlayVisible && !g_navLongPressTriggered) {
-    const uint16_t dx = (g_touchX > g_touchPressStartX) ? (g_touchX - g_touchPressStartX) : (g_touchPressStartX - g_touchX);
-    const uint16_t dy = (g_touchY > g_touchPressStartY) ? (g_touchY - g_touchPressStartY) : (g_touchPressStartY - g_touchY);
-    if (dx <= NAV_OVERLAY_MOVE_TOLERANCE &&
-        dy <= NAV_OVERLAY_MOVE_TOLERANCE &&
-        (nowMs - g_touchPressStartMs) >= NAV_OVERLAY_LONG_PRESS_MS &&
-        touchServiceAllowPageSwitch((uint8_t)getCurrentLcdPwm(), nowMs)) {
-      g_navLongPressTriggered = true;
-      showNavOverlay();
-    }
-  } else if (touchActive && g_navOverlayVisible) {
-    const int8_t pressedButton = getOverlayButtonAt(g_touchX, g_touchY);
+    const int8_t pressedButton = ts->touches == 1 ? getOverlayButtonAt(g_touchX, g_touchY) : -1;
     if (pressedButton != g_overlayPressedButton) {
       g_overlayPressedButton = pressedButton;
       renderNavOverlay();
     }
-  } else if (!touchActive && g_navOverlayVisible) {
-    // keep overlay open until explicit tap
+    return;
   }
-
-  g_touchWasActive = touchActive;
+  if (gesture.kind == GestureKind::Hold) {
+    if (touchServiceAllowPageSwitch((uint8_t)getCurrentLcdPwm(), nowMs)) showNavOverlay();
+  } else if (g_currentPage == PAGE_MAIN) {
+    handleMainWeatherGesture(gesture, nowMs);
+  } else if (g_currentPage == PAGE_DEBUG && gesture.kind == GestureKind::Tap &&
+             pointInRect(gesture.x, gesture.y, DEBUG_HARDWARE_BUTTON) &&
+             pointInRect(gesture.x + gesture.dx, gesture.y + gesture.dy, DEBUG_HARDWARE_BUTTON)) {
+    g_debugHardwareView = !g_debugHardwareView;
+    renderRescueDebugScreen();
+  }
 }
 
 void serviceOta() {
@@ -4472,6 +4735,12 @@ void serviceAmbientAndWake(uint32_t nowMs) {
 }
 
 void serviceNetworkJobs(uint32_t nowMs) {
+#if defined(WEATHER_MAPS_STAGE1)
+  if (WeatherMaps::blocksNetwork()) return;
+#endif
+#if defined(MAP_DIAGNOSTIC_TESTS)
+  if (mapDiagnosticsOwnsNetwork()) return;
+#endif
   static const uint32_t NETWORK_JOB_SLOT_MS = 750U;
 
   // Zapytania HTTP są synchroniczne. W menu mają ustąpić obsłudze dotyku,
@@ -4557,11 +4826,30 @@ void serviceRescueUi() {
   const uint32_t nowMs = millis();
 
   serviceAmbientAndWake(nowMs);
+#if defined(WEATHER_MAPS_STAGE1)
+  const uint32_t touchStart = millis();
+#endif
   serviceRescueTouch(nowMs);
+  // Keep sampling the panel before synchronous HTTP or LCD redraw can hide the swipe.
+  if (g_currentPage == PAGE_MAIN && !g_navOverlayVisible && g_touchGesture.tracking(nowMs)) return;
+#if defined(WEATHER_MAPS_STAGE1)
+  const uint32_t netStart = millis();
+#endif
   serviceNetworkJobs(nowMs);
+#if defined(WEATHER_MAPS_STAGE1)
+  const uint32_t uiStart = millis();
+#endif
   serviceMenuWifiScan(nowMs);
   serviceTimeSync();
   serviceCurrentPage(nowMs);
+#if defined(WEATHER_MAPS_STAGE1)
+  const uint32_t now = millis();
+  if (now - touchStart > 1000) {
+    Serial.printf("[MAP] loop stage ms: touch=%lu weatherNet=%lu ui=%lu\n",
+                  (unsigned long)(netStart - touchStart), (unsigned long)(uiStart - netStart),
+                  (unsigned long)(now - uiStart));
+  }
+#endif
 }
 
 bool pushImageToTft(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bitmap) {

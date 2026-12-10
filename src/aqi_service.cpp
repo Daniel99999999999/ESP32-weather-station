@@ -8,6 +8,7 @@
 #include "current_weather_service.h"
 #include "settings.h"
 #include "city_runtime.h"
+#include "hardware_diagnostics.h"
 
 static uint8_t s_selectedCityIndex = 0;
 static uint8_t s_roundRobinCityIndex = 0;
@@ -80,6 +81,7 @@ static bool parseJsonFloatField(const String &json, const char *token, float &ou
 
 // Pobiera AQI z konkretnej ścieżki WAQI; może to być id stacji albo nazwa miasta.
 static bool fetchAqiFromPath(AqiServiceData &outData, const String &path) {
+  const NetworkMemoryProbe memory("aqi");
   const String url = String("https://api.waqi.info/feed/") + path + "/?token=" + AQI_TOKEN;
 
   WiFiClientSecure client;
@@ -129,12 +131,18 @@ static bool fetchAqi(AqiServiceData &outData, uint8_t cityIndex) {
   }
 
   const String stationId = AQI_STATION_IDS[cityIndex];
+#if defined(WEATHER_MAPS_CONFIG)
+  Serial.printf("[API] aqi city=%u station\n", unsigned(cityIndex));
+#endif
   if (fetchAqiFromPath(outData, stationId)) {
     return true;
   }
 
   String cityName = currentWeatherServiceGetCityNameForCity(cityIndex);
   cityName.replace(" ", "%20");
+#if defined(WEATHER_MAPS_CONFIG)
+  Serial.printf("[API] aqi city=%u fallback\n", unsigned(cityIndex));
+#endif
   if (fetchAqiFromPath(outData, cityName)) {
     return true;
   }

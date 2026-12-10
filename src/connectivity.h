@@ -7,6 +7,7 @@
 #include <ArduinoOTA.h>
 
 #include "app_config.h"
+#include "hardware_diagnostics.h"
 #include "settings.h"
 
 extern volatile bool g_otaInProgress;
@@ -36,12 +37,14 @@ inline void setupOTA() {
   ArduinoOTA.setHostname(HOSTNAME);
 
   ArduinoOTA.onStart([]() {
+    diagnosticsPrintMemory("ota", "before");
     g_otaInProgress = true;
     g_otaProgressPercent = 0;
     FW_LOG_I("OTA start");
   });
 
   ArduinoOTA.onEnd([]() {
+    diagnosticsPrintMemory("ota", "after");
     g_otaProgressPercent = 100;
     g_otaInProgress = false;
     FW_LOG_I("OTA end");
@@ -53,6 +56,7 @@ inline void setupOTA() {
   });
 
   ArduinoOTA.onError([](ota_error_t error) {
+    diagnosticsPrintMemory("ota", "error");
     g_otaInProgress = false;
     log_e("OTA error[%u]", error);
   });
@@ -93,6 +97,7 @@ static bool connectUsingConfig(const char* ssid,
                                const IPAddress& subnet,
                                const IPAddress& dns,
                                uint8_t profileIndex) {
+  const NetworkMemoryProbe memory("wifi-connect");
   bool connected_static = false;
   bool connected_dhcp = false;
 

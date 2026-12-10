@@ -8,14 +8,16 @@
 
 void listFiles();
 
-void initFileSystem() {
-  if (LittleFS.begin()) {
+bool initFileSystem() {
+  const bool mounted = LittleFS.begin();
+  if (mounted) {
     FW_LOG_I("Flash FS available!");
+    listFiles();
   } else {
     log_e("Flash FS initialisation failed!");
   }
 
-  listFiles();
+  return mounted;
 }
 
 void listFiles() {

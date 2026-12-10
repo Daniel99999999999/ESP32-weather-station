@@ -2,6 +2,8 @@
 
 Stacja pogodowa dla ESP32 z ekranem dotykowym 320x480 opartym na kontrolerze ST7796. Firmware wyświetla bieżącą pogodę, prognozę, jakość powietrza, promieniowanie oraz historię temperatur dla trzech miast.
 
+Wersja **2.4.0** dodaje testowy wariant z mapami pogodowymi. Standardowy firmware pozostaje dostępny bez map.
+
 ## Funkcje
 
 - bieżąca pogoda i prognoza OpenWeatherMap,
@@ -40,6 +42,8 @@ Przykładowy build dla środowiska szeregowego:
 ```powershell
 pio run -e esp32-3248s035c-serial-com10
 ```
+
+Wariant map: `pio run -e weather-maps-stage5a`. Zawiera Chmury, Radar z LibreWXR lub RainViewer oraz modelowy potencjał burzowy. Domyślna paleta LibreWXR to 33/40 Max Storm. Do pełnego podkładu map skopiuj [europe.wxgeo](assets/weather_maps/europe.wxgeo) na microSD do `/maps/europe.wxgeo`. Szczegóły: [raport etapu V](docs/WEATHER_MAPS_STAGE5_RELEASE_CANDIDATE.md).
 
 Przed pierwszym uruchomieniem wgraj także zawartość systemu plików LittleFS z fontami i bitmapami:
 

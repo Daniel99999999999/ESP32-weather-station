@@ -48,7 +48,10 @@ typedef enum {
   PAGE_STATS = 1,
   PAGE_DEBUG = 2,
   PAGE_OTA_SERVICE = 3,
-  PAGE_MENU = 4
+  PAGE_MENU = 4,
+#if defined(WEATHER_MAPS_STAGE1)
+  PAGE_MAPS = 5,
+#endif
 } AppPage;
 
 enum NetworkJobType : uint8_t {
